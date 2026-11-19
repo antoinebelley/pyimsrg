@@ -158,6 +158,11 @@ only where the C++ result is wrong and no production run depends on it:
   the driver).  imsrg++ leaves a non-zero, unphysical one-body diagonal, which grows each time the
   operator is normal ordered.  pyimsrg gives the anti-symmetric matrix (zero diagonal); the
   off-diagonal and two-body parts agree with imsrg++.
+* **Arithmetic on 16-bit NO2B storage** (`no2b_precision=half`, imsrg++ mode `no2bhalf`).  imsrg++
+  rounds every product and sum back to 16 bits (half.hpp), so `w1 V1 + w2 V2` carries about three
+  significant digits per term.  pyimsrg promotes the storage to 32 bits on the first scale or add
+  (the elements read from the files are the same); `ThreeBodyNO2B.round_half_arithmetic = True`
+  restores the imsrg++ rounding and its numbers exactly (`tests/test_compat.py`).
 * **`DGTRLocal` at emax >= 8.**  The centre-of-mass factor is an alternating sum of Talmi
   coefficients with severe cancellation.  pyimsrg sums it exactly; imsrg++ loses up to 1e-4 relative
   accuracy at `2N+Lambda = 24` (see the `observables/m0nu.py` docstring).

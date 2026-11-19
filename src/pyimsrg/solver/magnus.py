@@ -44,6 +44,77 @@ def mp2_energy(H):
     return E
 
 
+def mp3_energy(H):
+    """Third-order MBPT energy (Operator::GetMP3_Energy): the pp-ladder, hh-ladder and ph-ring terms.
+
+    As in imsrg++ there are no occupation factors, and the ph term keeps its phase conventions
+    (imsrg++ itself notes that this term is not verified).
+    """
+    from ..commutator.tables import get_layout_tables, get_tables, scalar_tbme_gather
+    ms = H.ms
+    e = torch.diagonal(H.one)
+    Epp = Ehh = Eph = 0.0
+    for ib, (chb, chk) in enumerate(H.layout.blocks):
+        if chb != chk:
+            continue
+        tbc = ms.channels[chb]
+        if len(tbc.kets_hh) == 0 or len(tbc.kets_pp) == 0:
+            continue
+        M = H.two.block(ib)
+        hh, pp = config.to_index(tbc.kets_hh), config.to_index(tbc.kets_pp)
+        i, j = config.to_index(tbc.p[tbc.kets_hh]), config.to_index(tbc.q[tbc.kets_hh])
+        a, b = config.to_index(tbc.p[tbc.kets_pp]), config.to_index(tbc.q[tbc.kets_pp])
+        M_hhpp = M[hh][:, pp] / ((e[i] + e[j])[:, None] - (e[a] + e[b])[None, :])
+        Ehh += (2 * tbc.J + 1) * float(torch.trace(M_hhpp.T @ M[hh][:, hh] @ M_hhpp))
+        Epp += (2 * tbc.J + 1) * float(torch.trace(M_hhpp @ M[pp][:, pp] @ M_hhpp.T))
+
+    tab, lt = get_tables(ms), get_layout_tables(H.layout)
+    sixj = tab.sixj
+
+    def tbme(J, p, q, r, s):
+        """Unnormalized <pq J|H|rs J> (TwoBodyME::GetTBME_J)."""
+        flat, fac = scalar_tbme_gather(tab, lt, J, p, q, r, s)
+        norm = (1.0 + (2.0 ** 0.5 - 1.0) * (p == q).to(fac.dtype)) * (1.0 + (2.0 ** 0.5 - 1.0) * (r == s).to(fac.dtype))
+        return H.two.data[flat] * fac * norm
+
+    for tbc in ms.cc_channels:
+        if len(tbc.kets_ph) == 0:
+            continue
+        Jph = tbc.J
+        p, q = tbc.p[tbc.kets_ph], tbc.q[tbc.kets_ph]
+        # each ket as (hole h, particle x): phase_hx = 1 and phase_xh = -(-1)^(jh+jx-J), swapped when p is the particle
+        swap = ms.occ[p] < ms.occ[q]
+        sign = np.where(((ms.j2[p] + ms.j2[q]) // 2 - Jph) % 2 == 0, -1.0, 1.0)
+        h = config.to_index(np.where(swap, q, p))
+        x = config.to_index(np.where(swap, p, q))
+        ph_hx = config.to_device(np.where(swap, sign, 1.0))
+        ph_xh = config.to_device(np.where(swap, 1.0, sign))
+        # rows: ket I = (a, i);  columns: ket II = (b, j)
+        a, i, b, j = h[:, None], x[:, None], h[None, :], x[None, :]
+        ja, ji, jb, jj = tab.j2[a], tab.j2[i], tab.j2[b], tab.j2[j]
+        ka, ki, kb, kj = tab.jidx[a], tab.jidx[i], tab.jidx[b], tab.jidx[j]
+        lo1 = torch.maximum((ja - jb).abs(), (ji - jj).abs()) // 2
+        hi1 = torch.minimum(ja + jb, ji + jj) // 2
+        lo2 = torch.maximum((ji - jb).abs(), (ja - jj).abs()) // 2
+        hi2 = torch.minimum(ji + jb, ja + jj) // 2
+        V_iabj = torch.zeros(lo1.shape, dtype=H.one.dtype, device=H.one.device)
+        V_bjck = torch.zeros_like(V_iabj)
+        for J1 in range(int(torch.minimum(lo1, lo2).min()), int(torch.maximum(hi1, hi2).max()) + 1):
+            m1 = (lo1 <= J1) & (J1 <= hi1)
+            if m1.any():
+                t = sixj[ka, ki, Jph, kj, kb, J1] * (2 * J1 + 1) * tbme(J1, i, j, b, a)
+                V_iabj -= torch.where(m1, t, 0.0)
+            m2 = (lo2 <= J1) & (J1 <= hi2)
+            if m2.any():
+                t = sixj[kb, kj, Jph, ka, ki, J1] * (2 * J1 + 1) * tbme(J1, b, i, a, j)
+                V_bjck -= torch.where(m2, t, 0.0)
+        den = e[i] + e[j] - e[a] - e[b]
+        V_iabj = V_iabj * ph_xh[:, None] * ph_hx[None, :] / den
+        V_bjck = (V_bjck * ph_hx[None, :] * ph_hx[:, None]).T
+        Eph += (2 * Jph + 1) * float(torch.trace(V_iabj @ V_bjck @ V_iabj.T))
+    return Epp, Ehh, Eph
+
+
 def _omega_filename(scratch, n):
     return os.path.join(scratch, f"OMEGA_{os.getpid():06d}{n:03d}.npz")
 

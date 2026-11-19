@@ -156,7 +156,41 @@ R2 = operator_from_string(ms, "Rp2")          # any name of imsrg_util::Operator
 
 Other useful entry points: `pyimsrg.commutator.commutator(X, Y)`, `pyimsrg.solver.bch.bch_transform`,
 `pyimsrg.normal_ordering.do_normal_ordering`, `pyimsrg.io.shellmodel.write_tokyo`,
-`pyimsrg.io.no2b.ThreeBodyNO2B`, `pyimsrg.io.miyagi.read_operator2b_miyagi`.
+`pyimsrg.io.no2b.ThreeBodyNO2B`, `pyimsrg.io.miyagi.read_operator2b_miyagi`,
+`pyimsrg.solver.magnus.mp2_energy` / `mp3_energy`.
+
+A three-body force given as one NO2B file per low-energy constant is combined with
+`ThreeBodyNO2B.weighted_sum` (or with `*=`, `+=` on `ThreeBodyNO2B` objects) and passed to `HartreeFock`:
+
+```python
+from pyimsrg.io.no2b import ThreeBodyNO2B
+
+V3 = ThreeBodyNO2B.weighted_sum(ms, [("NO2B_half_..._c1_1_..._cE_0_....stream.bin", c1),
+                                     ("NO2B_half_..._cD_1_..._....stream.bin", cD)],
+                                16, 32, 28, precision="half")   # file3e1max, file3e2max, file3e3max
+hf = HartreeFock(H, V3)
+```
+
+imsrg++ rounds each product and sum on 16-bit storage back to 16 bits.  pyimsrg instead promotes
+the storage to 32 bits on the first scale or add; with `ThreeBodyNO2B.round_half_arithmetic = True`
+it rounds like imsrg++ and reproduces its numbers exactly.
+
+### Scripts written for pyIMSRG (imsrg_toolkit)
+
+`pyimsrg.compat` provides the interface of the imsrg++ Python bindings: `ModelSpace`, `Operator`
+(with `ThreeBody.SetMode("no2b" | "no2bhalf")`, `ReadFile`, and the `*=`, `+=` arithmetic),
+`ReadWrite`, `HartreeFock`, `HFMBPT`, `IMSRGSolver`, `OperatorFromString`, `Trel_Op`, `Commutator`
+and `BCH`, with the C++ method names.  A script runs on pyimsrg by changing its import:
+
+```python
+from pyimsrg.compat import *        # instead of: from pyIMSRG import *
+```
+
+and selects the device with `PYIMSRG_DEVICE=cuda`.  The `run`/`run_combine_delta` flows of
+imsrg_toolkit (`imsrg.py`) reproduce imsrg++ to ~1e-12 (energies, MP2, MP3, `.snt` files;
+`tests/test_compat.py`).  imsrg3f2 (factorized double commutators, hunter-gatherer, perturbative
+triples) and the parity-violating solvers (`IMSRGSolverPV`, `GeneratorPV`) are not available and raise
+`NotImplementedError`; switching the factorized commutators off (`SetUse_1b_Intermediates(False)`) is accepted.
 
 ## What is supported
 

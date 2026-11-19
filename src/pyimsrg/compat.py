@@ -1,0 +1,596 @@
+"""The interface of the imsrg++ Python bindings (pyIMSRG), on top of pyimsrg.
+
+Scripts written for pyIMSRG run on pyimsrg, and so on GPUs, by changing their import::
+
+    from pyimsrg.compat import *        # instead of: from pyIMSRG import *
+
+The device is chosen with the environment variable ``PYIMSRG_DEVICE`` (``cpu``, ``cuda``, ``auto``).
+
+The classes keep the C++ names and methods: ModelSpace, Operator (with ``ThreeBody`` in the
+``no2b`` and ``no2bhalf`` modes), ReadWrite, HartreeFock, HFMBPT, IMSRGSolver, plus
+OperatorFromString, Trel_Op and the Commutator and BCH namespaces.  Arithmetic follows imsrg++,
+including the three-body part (``H *= c``, ``H += H2``), except that 16-bit three-body storage is
+promoted to 32 bits when scaled or added; set ``ThreeBodyNO2B.round_half_arithmetic = True`` to
+round like imsrg++ (see io/no2b.py).  Features pyimsrg does not have (IMSRG(3), factorized double
+commutators, hunter-gatherer, perturbative triples, the parity-violating solvers) raise
+NotImplementedError instead of silently doing something else.
+"""
+from types import SimpleNamespace
+
+from . import config
+from . import modelspace as _modelspace
+from . import operator as _operator
+from .commutator import commutator as _commutator
+from .hartreefock import HartreeFock as _HartreeFock
+from .io.me2j import read_me2j
+from .io.miyagi import read_operator2b_miyagi
+from .io.no2b import ThreeBodyNO2B
+from .io.shellmodel import write_nushellx_int, write_nushellx_sps, write_tensor_tokyo, write_tokyo
+from .normal_ordering import do_normal_ordering, do_normal_ordering_core, undo_normal_ordering, undo_normal_ordering_core
+from .observables.basic import trel_op
+from .observables.registry import operator_from_string
+from .solver.bch import bch_product, bch_transform
+from .solver.magnus import IMSRGSolver as _IMSRGSolver
+from .solver.magnus import mp2_energy, mp3_energy
+
+__all__ = ["ModelSpace", "Operator", "ThreeBodyME", "ReadWrite", "HartreeFock", "HFMBPT", "IMSRGSolver",
+           "OperatorFromString", "Trel_Op", "Commutator", "BCH", "IMSRGSolverPV", "GeneratorPV", "ThreeBodyNO2B"]
+
+
+def _not_available(feature):
+    raise NotImplementedError(f"{feature} is not available in pyimsrg")
+
+
+def _only_false(feature):
+    """Setter of an imsrg++ option that pyimsrg supports only switched off."""
+    def setter(flag):
+        if flag:
+            _not_available(feature)
+    return setter
+
+
+# ---------------------------------------------------------------------------------- ModelSpace
+class ModelSpace(_modelspace.ModelSpace):
+    """ModelSpace(emax, reference, valence_space) with the setters and getters of the C++ class."""
+
+    def SetHbarOmega(self, hw):
+        self.hbar_omega = hw
+
+    def SetTargetMass(self, A):
+        self.set_target_mass(A)
+
+    def SetTargetZ(self, Z):
+        self.set_target_Z(Z)
+
+    def SetE3max(self, e3max):
+        self.e3max = e3max
+
+    def SetLmax(self, lmax):
+        """As ModelSpace::SetLmax: the model space is rebuilt without the orbits with l > lmax."""
+        if min(lmax, self.emax) != self.lmax:
+            self.__init__(self.emax, self.reference_string, self.valence_string, e3max=self.e3max, lmax=lmax,
+                          hw=self.hbar_omega, emax_unocc=self.emax_unocc)
+
+    def GetHbarOmega(self):
+        return self.hbar_omega
+
+    def GetTargetMass(self):
+        return self.target_mass
+
+    def GetTargetZ(self):
+        return self.target_Z
+
+    def GetEmax(self):
+        return self.emax
+
+    def GetE2max(self):
+        return self.e2max
+
+    def GetE3max(self):
+        return self.e3max
+
+    def GetLmax(self):
+        return self.lmax
+
+    def GetNumberOrbits(self):
+        return self.norbits
+
+    def GetAref(self):
+        return self.Aref
+
+    def GetZref(self):
+        return self.Zref
+
+    def GetOrbitIndex(self, *args):
+        """GetOrbitIndex(n, l, j2, tz2) or GetOrbitIndex("p0p3")."""
+        return self.get_orbit_index_from_string(args[0]) if len(args) == 1 else self.get_orbit_index(*args)
+
+
+# ---------------------------------------------------------------------------------- Operator
+class ThreeBodyME:
+    """Operator.ThreeBody.  Only the NO2B storages exist in pyimsrg: SetMode("no2b") or SetMode("no2bhalf")."""
+
+    PRECISION = {"no2b": "single", "no2bhalf": "half"}
+
+    def __init__(self, ms):
+        self.ms = ms
+        self.mode = None
+        self.storage = None
+
+    def copy(self):
+        new = ThreeBodyME(self.ms)
+        new.mode = self.mode
+        new.storage = None if self.storage is None else self.storage.copy()
+        return new
+
+    def SetMode(self, mode):
+        if mode == self.mode:
+            print(f"In SetMode but mode is already {mode}. Doing nothing.")
+            return
+        if mode not in self.PRECISION:
+            _not_available(f"Three-body storage mode '{mode}' (only no2b and no2bhalf)")
+        self.mode = mode
+        self.storage = ThreeBodyNO2B(self.ms, precision=self.PRECISION[mode])
+
+    def GetStorageMode(self):
+        return self.mode
+
+    def IsAllocated(self):
+        return self.storage is not None
+
+    def Is_PN_Mode(self):
+        return False
+
+    def ReadFile(self, filenames, ints):
+        """ReadFile([filename], [file_e1max, file_e2max, file_e3max(, file_lmax)])."""
+        if self.storage is None:
+            raise ValueError("Call ThreeBody.SetMode('no2b') or SetMode('no2bhalf') before ReadFile")
+        self.storage.read_file(filenames[0], ints[0], ints[1], ints[2], ints[3] if len(ints) > 3 else None)
+
+    def Erase(self):
+        if self.storage is not None:
+            self.storage.erase()
+
+    def Deallocate(self):
+        self.storage = None
+
+    def __imul__(self, x):
+        if self.storage is not None:
+            self.storage *= x
+        return self
+
+    def _add(self, other, sign):
+        if other.storage is None:
+            return self
+        if self.storage is None:
+            self.mode, self.storage = other.mode, other.storage.copy()
+            if sign < 0:
+                self.storage *= -1
+        elif other.mode != self.mode:
+            raise ValueError(f"Adding three-body parts with incompatible storage modes {other.mode} and {self.mode}")
+        elif sign > 0:
+            self.storage += other.storage
+        else:
+            self.storage -= other.storage
+        return self
+
+    def __iadd__(self, other):
+        return self._add(other, 1)
+
+    def __isub__(self, other):
+        return self._add(other, -1)
+
+
+class Operator:
+    """Operator(ms), Operator(ms, j_rank, t_rank, parity, particle_rank) or Operator(op) (a copy)."""
+
+    def __init__(self, *args):
+        if len(args) == 1 and isinstance(args[0], Operator):
+            self.op = args[0].op.copy()
+            self.ThreeBody = args[0].ThreeBody.copy()
+            return
+        if len(args) not in (1, 5) or not isinstance(args[0], _modelspace.ModelSpace):
+            raise TypeError("Operator(ModelSpace), Operator(ModelSpace, jrank, trank, parity, particle_rank) "
+                            "or Operator(Operator)")
+        ms = args[0]
+        self.op = _operator.Operator(ms, *args[1:])
+        self.ThreeBody = ThreeBodyME(ms)
+
+    @classmethod
+    def wrap(cls, op, threebody=None):
+        """The compat Operator around a pyimsrg Operator (no copy)."""
+        new = cls.__new__(cls)
+        new.op = op
+        new.ThreeBody = ThreeBodyME(op.ms) if threebody is None else threebody
+        return new
+
+    def __repr__(self):
+        return repr(self.op)
+
+    # ------------------------------------------------------------------ parts and properties
+    @property
+    def ZeroBody(self):
+        return self.op.zero
+
+    @ZeroBody.setter
+    def ZeroBody(self, value):
+        self.op.zero = float(value)
+
+    @property
+    def OneBody(self):
+        return self.op.one.cpu().numpy()
+
+    @OneBody.setter
+    def OneBody(self, value):
+        self.op.one = config.to_device(value)
+
+    def GetOneBody(self, i, j):
+        return float(self.op.one[i, j])
+
+    def GetModelSpace(self):
+        return self.op.ms
+
+    def GetJRank(self):
+        return self.op.rank_J
+
+    def GetTRank(self):
+        return self.op.rank_T
+
+    def GetParity(self):
+        return self.op.parity
+
+    def GetParticleRank(self):
+        return self.op.particle_rank
+
+    def SetParticleRank(self, rank):
+        self.op.particle_rank = rank
+
+    def SetHermitian(self):
+        self.op.herm = 1
+
+    def SetAntiHermitian(self):
+        self.op.herm = -1
+
+    def SetNonHermitian(self):
+        self.op.herm = 0
+
+    def IsHermitian(self):
+        return self.op.herm == 1
+
+    def IsAntiHermitian(self):
+        return self.op.herm == -1
+
+    def IsNonHermitian(self):
+        return self.op.herm == 0
+
+    def IsReduced(self):
+        return self.op.reduced
+
+    def MakeReduced(self):
+        self.op.make_reduced()
+
+    def MakeNotReduced(self):
+        self.op.make_not_reduced()
+
+    # ------------------------------------------------------------------ arithmetic
+    def __iadd__(self, other):
+        if isinstance(other, Operator):
+            self.op += other.op
+            self.ThreeBody += other.ThreeBody
+        else:
+            self.op += other
+        return self
+
+    def __isub__(self, other):
+        if isinstance(other, Operator):
+            self.op -= other.op
+            self.ThreeBody -= other.ThreeBody
+        else:
+            self.op -= other
+        return self
+
+    def __imul__(self, x):
+        self.op *= x
+        if self.op.particle_rank > 2:
+            self.ThreeBody *= x
+        return self
+
+    def __itruediv__(self, x):
+        return self.__imul__(1.0 / x)
+
+    def __add__(self, other):
+        out = Operator(self)
+        out += other
+        return out
+
+    def __sub__(self, other):
+        out = Operator(self)
+        out -= other
+        return out
+
+    def __mul__(self, x):
+        out = Operator(self)
+        out *= x
+        return out
+
+    __rmul__ = __mul__
+
+    def __truediv__(self, x):
+        return self * (1.0 / x)
+
+    def __neg__(self):
+        return self * -1.0
+
+    def Erase(self):
+        self.op.erase()
+        self.ThreeBody.Erase()
+
+    def EraseZeroBody(self):
+        self.op.zero = 0.0
+
+    def EraseOneBody(self):
+        self.op.one.zero_()
+
+    def EraseTwoBody(self):
+        self.op.two.data.zero_()
+
+    def EraseThreeBody(self):
+        self.ThreeBody.Erase()
+
+    def ScaleZeroBody(self, x):
+        self.op.scale_zero_body(x)
+
+    def ScaleOneBody(self, x):
+        self.op.scale_one_body(x)
+
+    def ScaleTwoBody(self, x):
+        self.op.scale_two_body(x)
+
+    def Norm(self):
+        return self.op.norm()
+
+    def OneBodyNorm(self):
+        return self.op.one_body_norm()
+
+    def TwoBodyNorm(self):
+        return self.op.two_body_norm()
+
+    # ------------------------------------------------------------------ normal ordering
+    def _normal_ordered(self, fn):
+        if self.op.particle_rank > 2 and self.ThreeBody.IsAllocated():
+            _not_available("Normal ordering of three-body operators (use HartreeFock.GetNormalOrderedH)")
+        return Operator.wrap(fn(self.op))
+
+    def DoNormalOrdering(self):
+        return self._normal_ordered(do_normal_ordering)
+
+    def UndoNormalOrdering(self):
+        return self._normal_ordered(undo_normal_ordering)
+
+    def DoNormalOrderingCore(self):
+        return self._normal_ordered(do_normal_ordering_core)
+
+    def UndoNormalOrderingCore(self):
+        return self._normal_ordered(undo_normal_ordering_core)
+
+    # ------------------------------------------------------------------ perturbation theory
+    def GetMP2_Energy(self):
+        return mp2_energy(self.op)
+
+    def GetMP3_Energy(self):
+        return list(mp3_energy(self.op))
+
+    def GetMP2_3BEnergy(self):
+        """Zero, as in imsrg++, which needs the 3N in pn storage (never the case for NO2B storage)."""
+        if self.op.particle_rank > 2 and self.ThreeBody.IsAllocated():
+            print("GetMP2_3BEnergy  needs 3N in pn format. Returning zero.")
+        return 0.0
+
+
+def OperatorFromString(ms, name):
+    return Operator.wrap(operator_from_string(ms, name))
+
+
+def Trel_Op(ms):
+    return Operator.wrap(trel_op(ms))
+
+
+# ---------------------------------------------------------------------------------- ReadWrite
+class ReadWrite:
+    """File input/output.  The names of the last interaction files read go in the headers of the outputs."""
+
+    def __init__(self):
+        self.File2N = "none"
+        self.File3N = "none"
+        self.scratch_dir = ""
+
+    def SetScratchDir(self, d):
+        self.scratch_dir = d
+        print(f"Setting scratch dir to {d}")
+
+    def GetScratchDir(self):
+        return self.scratch_dir
+
+    def ReadBareTBME_Darmstadt(self, filename, H, e1max, e2max, lmax):
+        read_me2j(filename, H.op, e1max, e2max, lmax)
+        self.File2N = filename
+
+    def ReadOperator2b_Miyagi(self, filename, ms):
+        return Operator.wrap(read_operator2b_miyagi(filename, ms))
+
+    def WriteTokyo(self, op, filename, mode):
+        write_tokyo(op.op, filename, mode, self.File2N, self.File3N)
+
+    def WriteTensorTokyo(self, filename, op):
+        write_tensor_tokyo(filename, op.op, self.File2N, self.File3N)
+
+    def WriteNuShellX_int(self, op, filename):
+        write_nushellx_int(op.op, filename, "int", self.File2N, self.File3N)
+
+    def WriteNuShellX_op(self, op, filename):
+        write_nushellx_int(op.op, filename, "op", self.File2N, self.File3N)
+
+    def WriteNuShellX_sps(self, op, filename):
+        write_nushellx_sps(op.op, filename)
+
+
+# ---------------------------------------------------------------------------------- Hartree-Fock
+class HartreeFock:
+    """HartreeFock(H): the three-body part of H is used when its particle rank is 3, as in imsrg++."""
+
+    def __init__(self, H):
+        threebody = H.ThreeBody.storage if H.GetParticleRank() > 2 else None
+        self.hf = _HartreeFock(H.op, threebody)
+
+    @property
+    def EHF(self):
+        return self.hf.EHF
+
+    @property
+    def e1hf(self):
+        return self.hf.e1hf
+
+    @property
+    def e2hf(self):
+        return self.hf.e2hf
+
+    @property
+    def e3hf(self):
+        return self.hf.e3hf
+
+    def Solve(self):
+        self.hf.solve()
+
+    def PrintSPE(self):
+        self.hf.print_spe()
+
+    def PrintSPEandWF(self):
+        self.hf.print_spe()
+
+    def FreezeOccupations(self):
+        self.hf.freeze_occupations = True
+
+    def UnFreezeOccupations(self):
+        self.hf.freeze_occupations = False
+
+    def GetNormalOrderedH(self, particle_rank=2):
+        if particle_rank != 2:
+            _not_available("GetNormalOrderedH with particle_rank > 2 (three-body normal-ordered operators)")
+        return Operator.wrap(self.hf.get_normal_ordered_H(2))
+
+    def TransformToHFBasis(self, op):
+        return Operator.wrap(self.hf.transform_to_hf_basis(op.op))
+
+
+class HFMBPT(HartreeFock):
+    """HFMBPT: Solve and GetNormalOrderedH are those of HartreeFock (natural orbitals are not available)."""
+
+    def GetNaturalOrbitals(self):
+        _not_available("Natural orbitals (HFMBPT::GetNaturalOrbitals)")
+
+
+# ---------------------------------------------------------------------------------- IMSRG solver
+class IMSRGSolver:
+    """Magnus IMSRG(2) solver (methods magnus and magnus_euler)."""
+
+    def __init__(self, H):
+        self.solver = _IMSRGSolver(H.op)
+
+    def SetHin(self, H):
+        s = self.solver
+        s.H_0 = s.H_s = H.op
+        s.eta = H.op.same_kind(herm=-1)
+        if s.omegas[-1].norm() > 1e-6:
+            s.new_omega()
+        else:
+            s.omegas[-1] = s.eta.copy()
+
+    def SetReadWrite(self, rw):
+        self.solver.scratch = rw.GetScratchDir()
+
+    def SetMethod(self, method):
+        self.solver.method = method
+
+    def SetDenominatorPartitioning(self, dp):
+        self.solver.set_denominator_partitioning(dp)
+
+    def SetEtaCriterion(self, x):
+        self.solver.eta_criterion = x
+
+    def SetSmax(self, x):
+        self.solver.smax = x
+
+    def SetDsmax(self, x):
+        self.solver.set_dsmax(x)
+
+    def SetDs(self, x):
+        self.solver.set_ds(x)
+
+    def SetdOmega(self, x):
+        self.solver.norm_domega = x
+
+    def SetOmegaNormMax(self, x):
+        self.solver.omega_norm_max = x
+
+    def SetODETolerance(self, x):
+        """Only used by the ODE flow solvers, which pyimsrg does not have."""
+
+    def SetDenominatorDelta(self, x):
+        self.solver.generator.denominator_delta = x
+
+    def SetDenominatorDeltaIndex(self, i):
+        self.solver.generator.denominator_delta_index = i
+
+    def SetDenominatorDeltaOrbit(self, orbit):
+        self.solver.generator.denominator_delta_index = (
+            -12345 if orbit == "all" else self.solver.ms.get_orbit_index_from_string(orbit))
+
+    def SetGenerator(self, generator):
+        self.solver.set_generator(generator)
+
+    def SetFlowFile(self, filename):
+        self.solver.set_flowfile(filename)
+
+    SetHunterGatherer = staticmethod(_only_false("The hunter-gatherer mode (imsrg3f2)"))
+
+    def Solve(self):
+        self.solver.solve()
+
+    def GetH_s(self):
+        return Operator.wrap(self.solver.H_s.copy())
+
+    def Transform(self, op):
+        return Operator.wrap(self.solver.transform(op.op))
+
+    def CleanupScratch(self):
+        self.solver.cleanup_scratch()
+
+    def CalculatePerturbativeTriples(self):
+        _not_available("CalculatePerturbativeTriples")
+
+
+class IMSRGSolverPV:
+    def __init__(self, *args, **kwargs):
+        _not_available("IMSRGSolverPV (parity-violating IMSRG)")
+
+
+class GeneratorPV:
+    def __init__(self, *args, **kwargs):
+        _not_available("GeneratorPV (parity-violating IMSRG)")
+
+
+# ---------------------------------------------------------------------------------- namespaces
+Commutator = SimpleNamespace(
+    Commutator=lambda X, Y: Operator.wrap(_commutator(X.op, Y.op)),
+    SetUseIMSRG3=_only_false("IMSRG(3)"),
+    FactorizedDoubleCommutator=SimpleNamespace(
+        SetUse_1b_Intermediates=_only_false("Factorized double commutators (imsrg3f2)"),
+        SetUse_2b_Intermediates=_only_false("Factorized double commutators (imsrg3f2)"),
+    ),
+)
+
+BCH = SimpleNamespace(
+    BCH_Transform=lambda op, omega: Operator.wrap(bch_transform(op.op, omega.op)),
+    BCH_Product=lambda X, Y: Operator.wrap(bch_product(X.op, Y.op)),
+    SetUseFactorizedCorrection=_only_false("The factorized BCH correction (imsrg3f2)"),
+)

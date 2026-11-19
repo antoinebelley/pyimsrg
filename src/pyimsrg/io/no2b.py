@@ -14,7 +14,11 @@ Storage mirrors imsrg++: channels (J2, P2, J1=j_c, P1, T3), states
 Two contractions are provided (they are all that HF + the NO2B approximation need):
   * ``monopole_contract(rho)``  -> V3_ij = sum rho_ab rho_cd Vmon3(a c i; b d j), used in the Fock matrix
   * ``no2b_channel(tbc, rho)``  -> V3NO^J_(pq),(p'q') = sum_ab rho_ab V(p q a; p' q' b; J)/(2J+1) /norms
+
+Storages can be scaled and added (``*=``, ``+=``, ``-=``), e.g. to build a Hamiltonian from one file
+per low-energy constant, see ``weighted_sum``.
 """
+import copy
 import gzip
 import math
 import os
@@ -186,36 +190,124 @@ def iso_coeff(ta, tb, tc, T12, T3x2):
     return _iso_cg(ta, tb, T12) * _iso_cg3(T12, ta + tb, tc, T3x2)
 
 
+_CHUNK = 1 << 24   # elements per step of the scale/add loops (bounds the temporaries)
+
+
+def _chunks(n):
+    for start in range(0, n, _CHUNK):
+        yield slice(start, min(start + _CHUNK, n))
+
+
 class ThreeBodyNO2B:
-    def __init__(self, ms, filename, file_emax, file_e2max, file_e3max, file_lmax=None, precision="single"):
+    """NO2B three-body storage, 32-bit (``precision="single"``, imsrg++ mode no2b) or 16-bit
+    (``precision="half"``, mode no2bhalf).  Without ``filename`` the storage starts at zero."""
+
+    # imsrg++ rounds every product and sum on 16-bit storage back to 16 bits (half.hpp), so a weighted
+    # sum of files loses about 3 digits per step.  pyimsrg instead promotes 16-bit storage to 32 bits on
+    # the first scale or add; set this to True to reproduce imsrg++ bit for bit.
+    round_half_arithmetic = False
+
+    def __init__(self, ms, filename=None, file_emax=None, file_e2max=-1, file_e3max=None, file_lmax=None,
+                 precision="single"):
         self.ms = ms
         self.filename = filename
         self.emax = ms.emax
         self.e2max = ms.e2max
         self.e3max = ms.e3max
         self.lmax = min(ms.emax, ms.lmax)
-        self.dtype = np.float16 if precision == "half" else np.float32
+        self.dtype = np.float16 if precision == "half" else np.float32   # of the files; data may be promoted
         self.orbs = iso_orbits(self.emax, self.lmax)
         self.norb = len(self.orbs)
         self.nlj2idx = {(int(o[0]), int(o[1]), int(o[2])): i for i, o in enumerate(self.orbs)}
         self._build_channels()
-        file_lmax = file_emax if file_lmax is None else file_lmax
-        if file_e2max < 0:
-            raise ValueError("file3e2max must be given for no2b files (it has no default in imsrg++ either)")
-        self._read(filename, file_emax, file_e2max, file_e3max, file_lmax)
+        self.data = np.zeros(self.size, dtype=self.dtype)
+        self._invalidate()
+        if filename is not None:
+            self.read_file(filename, file_emax, file_e2max, file_e3max, file_lmax)
+
+    def _invalidate(self):
+        """Forget everything computed from the matrix elements."""
         self._rho_key = None
         self._no2b_cache = {}
         self._vmon3 = None
 
+    # ------------------------------------------------------------------ arithmetic
+    def copy(self):
+        new = copy.copy(self)
+        new.data = self.data.copy()
+        new._invalidate()
+        return new
+
+    def erase(self):
+        self.data[:] = 0
+        self._invalidate()
+        return self
+
+    def _promote(self):
+        if self.data.dtype == np.float16 and not self.round_half_arithmetic:
+            self.data = self.data.astype(np.float32)
+
+    def __imul__(self, x):
+        """Scale with the rounding of imsrg++: float *= double for 32-bit storage, half *= float for 16-bit."""
+        self._promote()
+        d = self.data
+        for s in _chunks(d.size):
+            if d.dtype == np.float16:
+                d[s] = (d[s].astype(np.float32) * np.float32(x)).astype(np.float16)
+            else:
+                d[s] = (d[s].astype(np.float64) * x).astype(np.float32)
+        self._invalidate()
+        return self
+
+    def _add(self, other, sign):
+        if not isinstance(other, ThreeBodyNO2B):
+            return NotImplemented
+        if (other.emax, other.e2max, other.e3max, other.lmax) != (self.emax, self.e2max, self.e3max, self.lmax):
+            raise ValueError("Adding NO2B storages with different emax/e2max/e3max/lmax")
+        self._promote()
+        d, o = self.data, other.data
+        for s in _chunks(d.size):
+            # summed in double then rounded once: the correctly rounded 16/32-bit sum, as in imsrg++
+            d[s] = (d[s].astype(np.float64) + sign * o[s].astype(np.float64)).astype(d.dtype)
+        self._invalidate()
+        return self
+
+    def __iadd__(self, other):
+        return self._add(other, 1)
+
+    def __isub__(self, other):
+        return self._add(other, -1)
+
+    @classmethod
+    def weighted_sum(cls, ms, terms, file_emax, file_e2max, file_e3max, file_lmax=None, precision="single"):
+        """sum_i w_i V_i for terms = [(filename, w), ...], one file in memory at a time.
+
+        Each file is scaled and then added, in the order given, like the Operator arithmetic of imsrg++.
+        """
+        total = cls(ms, precision=precision)
+        for filename, w in terms:
+            term = cls(ms, filename, file_emax, file_e2max, file_e3max, file_lmax, precision=precision)
+            term *= w
+            total += term
+            del term
+        return total
+
     # ------------------------------------------------------------------ channels
     def _build_channels(self):
+        """Channel structure, shared by all storages of the same model space."""
+        key = ("no2b_channels", self.emax, self.e2max, self.e3max, self.lmax)
+        if key not in self.ms.cache:
+            self.ms.cache[key] = self._make_channels()
+        self.__dict__.update(self.ms.cache[key])
+
+    def _make_channels(self):
         o = self.orbs
         N = self.norb
         n, l, j, e = o[:, 0], o[:, 1], o[:, 2], o[:, 3]
         emax, e2max, e3max, lmax = self.emax, self.e2max, self.e3max, self.lmax
         J2max = min(2 * lmax + 1, e2max + 1)
-        self.channels = []           # list of dict(J2,P2,J1,P1,T3, a,b,c,T (arrays), ndim, offset)
-        self.chan_index = {}
+        channels = []           # list of dict(J2,P2,J1,P1,T3, a,b,c,T (arrays), ndim, offset)
+        chan_index = {}
         keys, idxs, phs = [], [], []
         off = 0
         for J2 in range(J2max + 1):
@@ -248,19 +340,18 @@ class ThreeBodyNO2B:
                                             PH.append(1 - 2 * (((j[ia] + j[ib]) // 2 + J2 + T2) % 2))
                             if not A:
                                 continue
-                            ch = len(self.channels)
+                            ch = len(channels)
                             nd = len(A)
                             info = dict(J2=J2, P2=P2, J1=J1, P1=P1, T3=T3, a=np.array(A), b=np.array(B), c=np.array(C),
                                         T=np.array(T), ph=np.array(PH), ndim=nd, offset=off)
-                            self.channels.append(info)
-                            self.chan_index[(J2, P2, J1, P1, T3)] = ch
+                            channels.append(info)
+                            chan_index[(J2, P2, J1, P1, T3)] = ch
                             st = np.arange(nd)
                             # lookup keys for both orderings (a,b) and (b,a)
                             for (x, y, phase) in ((info["a"], info["b"], np.ones(nd, dtype=np.int64)), (info["b"], info["a"], info["ph"])):
                                 k = ((((ch * N + x) * N + y) * N + info["c"]) * 2 + info["T"])
                                 keys.append(k); idxs.append(st); phs.append(phase)
                             off += nd * (nd + 1) // 2
-        self.size = off
         keys = np.concatenate(keys)
         idxs = np.concatenate(idxs)
         phs = np.concatenate(phs)
@@ -268,15 +359,15 @@ class ThreeBodyNO2B:
         keys, idxs, phs = keys[order], idxs[order], phs[order]
         # (a,a) appears twice with the same key: keep unique
         uniq = np.concatenate([[True], keys[1:] != keys[:-1]])
-        self._keys, self._idx, self._ph = keys[uniq], idxs[uniq], phs[uniq]
-        nchan = len(self.channels)
+        nchan = len(channels)
         # dense channel lookup [J2, P2, J1idx, P1, T3idx]
-        self._chan_tab = -np.ones((J2max + 1, 2, lmax + 1, 2, 2), dtype=np.int64)
-        for (J2, P2, J1, P1, T3), ch in self.chan_index.items():
-            self._chan_tab[J2, P2, (J1 - 1) // 2, P1, (T3 - 1) // 2] = ch
-        self._J2max = J2max
-        self._offsets = np.array([c["offset"] for c in self.channels] + [off], dtype=np.int64)
-        log(f"NO2B storage: {nchan} channels, {self.size} elements ({self.size * np.dtype(self.dtype).itemsize / 1e9:.3f} GB)")
+        chan_tab = -np.ones((J2max + 1, 2, lmax + 1, 2, 2), dtype=np.int64)
+        for (J2, P2, J1, P1, T3), ch in chan_index.items():
+            chan_tab[J2, P2, (J1 - 1) // 2, P1, (T3 - 1) // 2] = ch
+        log(f"NO2B storage: {nchan} channels, {off} elements ({off * np.dtype(self.dtype).itemsize / 1e9:.3f} GB)")
+        return dict(channels=channels, chan_index=chan_index, size=off,
+                    _keys=keys[uniq], _idx=idxs[uniq], _ph=phs[uniq], _chan_tab=chan_tab, _J2max=J2max,
+                    _offsets=np.array([c["offset"] for c in channels] + [off], dtype=np.int64))
 
     def _state_lookup(self, ch, a, b, c, T):
         """Vectorized (state index, phase, found) for states (a,b,c,T) in channels ch."""
@@ -294,15 +385,20 @@ class ThreeBodyNO2B:
         return np.where(J2 <= self._J2max, ch, -1)
 
     # ------------------------------------------------------------------ reading
-    def _read(self, filename, Emax, E2max, E3max, Lmax):
+    def read_file(self, filename, file_emax, file_e2max, file_e3max, file_lmax=None):
+        """Set the elements found in a NO2B file (ThreeBodyStorage_no2b::ReadFile); the others are kept."""
         if not os.path.exists(filename):
             raise IOError(f"No such file: {filename}")
+        if file_e2max is None or file_e2max < 0:
+            raise ValueError("file3e2max must be given for no2b files (it has no default in imsrg++ either)")
+        self.filename = filename
+        Emax, E2max, E3max = file_emax, file_e2max, file_e3max
+        Lmax = file_emax if file_lmax is None else file_lmax
         file_orbs = iso_orbits(Emax, Lmax)
         n_to_read = count_me(file_orbs, Emax, E2max, E3max, self.emax)
         mode = "bin" if "stream.bin" in filename else ("gz" if filename.endswith(".gz") else "me3j")
         log(f"ThreeBodyNO2B::read {filename} (mode {mode}, {8 * np.dtype(self.dtype).itemsize}-bit), reading {n_to_read} elements")
         reader = _ValueReader(filename, mode, self.dtype, n_to_read)
-        self.data = np.zeros(self.size, dtype=self.dtype)
         # map file orbits to storage orbits
         fo = file_orbs
         remap = np.array([self.nlj2idx.get((int(o[0]), int(o[1]), int(o[2])), -1) for o in fo], dtype=np.int64)
@@ -338,8 +434,9 @@ class ThreeBodyNO2B:
             hi = np.maximum(ib, ik) + 1
             lo = np.minimum(ib, ik) + 1
             idx = self._offsets[ch] + hi * (hi - 1) // 2 + lo - 1
-            self.data[idx] = (vk * pb * pk).astype(self.dtype)
+            self.data[idx] = (vk * pb * pk).astype(self.data.dtype)
             nstored += len(idx)
+        self._invalidate()
         log(f"Done reading NO2B: {counter} elements read, {nstored} stored")
 
     # ------------------------------------------------------------------ dense channel matrices

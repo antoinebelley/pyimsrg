@@ -25,6 +25,7 @@ C++ code (Python bindings `pyIMSRG` or the `imsrg++` binary) in `tests/`, to ~1e
 | `TwoBodyME.cc`: storage (`MatEl`), `GetTBME_J_norm`, `GetTBME_J`, `Norm`, `Set_pn_TBME_from_iso` | `operator.py`: `BlockLayout`, `TwoBodyME` (flat tensor), `get_tbme_norm`, `get_tbme`, `norm_weight_vector`; `io/me2j._set_pn_from_iso` | |
 | `Operator::DoNormalOrdering2`, `UndoNormalOrdering`, `DoNormalOrderingCore`, `UndoNormalOrderingCore` | `normal_ordering.py`: `normal_order`, `do_normal_ordering`, `undo_normal_ordering`, `do/undo_normal_ordering_core` | scalar and non-reduced: verified; reduced (tensor) branch delegates to `tensor_kernels.reduced_no_contraction` |
 | `Operator::GetMP2_Energy` | `solver/magnus.py`: `mp2_energy` | verified |
+| `Operator::GetMP3_Energy`, `GetMP2_3BEnergy` | `solver/magnus.py`: `mp3_energy`; `compat.Operator.GetMP2_3BEnergy` (zero for NO2B storage, as in imsrg++) | verified (pp, hh and ph terms) |
 
 ## Commutators (IMSRG(2))
 
@@ -67,6 +68,7 @@ HF monopole; `tbme_flat_index`; `block_id_table`; `diag_ket_entries`).
 | `HartreeFock::TransformToHFBasis` | `HartreeFock.transform_to_hf_basis` | |
 | `basis=oscillator` path in `imsrg++.cc` | `HartreeFock.get_normal_ordered_H_oscillator` | |
 | `ThreeBodyME/ThreeBodyStorage_no2b.cc`: `ReadFile`, `CountME`, `GetME_iso_no2b`, `GetME_pn_no2b` | `io/no2b.py`: `ThreeBodyNO2B`, `count_me`, `_ValueReader`, `iso_coeff` | only the file prefix needed for emax/e3max is read; `no2b_precision` |
+| `ThreeBodyStorage_no2b::Multiply`, `Add`, `Subtract`, `Erase`; `ThreeBodyME::operator*=`, `operator+=` | `ThreeBodyNO2B.__imul__`, `__iadd__`, `__isub__`, `erase`, `weighted_sum` | verified; 16-bit storage promoted to 32 bits unless `round_half_arithmetic` |
 | other 3N storages (`ThreeBodyStorage_iso/pn/mono`, `Jacobi3BME.cc`), `GetTransformed3B` | not ported | |
 
 ## File I/O
@@ -104,4 +106,4 @@ HF monopole; `tbme_flat_index`; `block_id_table`; `diag_ket_entries`).
 | imsrg++ | pyimsrg |
 |---------|---------|
 | `UnitTest.cc` (`RandomOp`, commutator checks) | `tests/` (pytest), using `UnitTest.RandomOp` through `tests/reference/cpp_bridge.py` |
-| `pyIMSRG.cc` (pybind11 bindings) | used as the reference implementation in the tests (`cpp_to_numpy`, `numpy_to_cpp`, `max_diff`) |
+| `pyIMSRG.cc` (pybind11 bindings) | used as the reference implementation in the tests (`cpp_to_numpy`, `numpy_to_cpp`, `max_diff`) ; its interface (the classes and methods used by imsrg_toolkit) is `compat.py` |
