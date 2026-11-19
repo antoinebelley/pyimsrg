@@ -7,7 +7,7 @@ name = "pyimsrg"
 version = "0.1.0"
 description = "Pure-Python (PyTorch) port of imsrg++: HF + Magnus IMSRG(2) for nuclei, CPU or GPU"
 readme = "README.md"
-license = { text = "GPL-2.0-or-later" }
+license = { text = "GPL-3.0-or-later" }
 requires-python = ">=3.9"
 authors = [{ name = "Antoine Belley" }]
 dependencies = ["numpy", "scipy", "torch>=2.0"]

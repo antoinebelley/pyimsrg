@@ -229,5 +229,6 @@ with `--runslow`, emax 4 with NN+3N).
 
 ## License and credits
 
-pyimsrg is a translation of imsrg++ by S. R. Stroberg and contributors and is distributed under the same
-license (GPL-2.0-or-later).  Please cite imsrg++ and the IMSRG literature when using it.
+pyimsrg is a translation of imsrg++ by S. R. Stroberg and contributors (GPL-2.0-or-later) and is
+distributed under the GNU General Public License, version 3 or later (see `LICENSE`).  Please cite
+imsrg++ and the IMSRG literature when using it.
