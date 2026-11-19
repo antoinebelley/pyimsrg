@@ -1,0 +1,233 @@
+# pyimsrg
+
+`pyimsrg` is a pure-Python port of [imsrg++](https://github.com/ragnarstroberg/imsrg) (S. R. Stroberg),
+written on top of PyTorch so that the same code runs on a laptop CPU or on a GPU (e.g. the H100 nodes of
+the Alliance Canada cluster Fir).  It implements the in-medium similarity renormalization group at the
+IMSRG(2) level with the Magnus formulation:
+
+* Hartree-Fock with two-body (Darmstadt `.me2j`) and three-body (NO2B `.stream.bin` / `.me3j`) interactions,
+* normal ordering, white / atan / imaginary-time / wegner generators (single reference and shell-model),
+* Magnus IMSRG(2) with BCH transformations, Omega spilled to a scratch directory if requested,
+* single-reference ground-state energies and valence-space (VS-IMSRG) effective interactions written
+  in the Tokyo/KSHELL `.snt` or NuShellX `.int/.sp` formats,
+* consistently evolved operators (`Operators=Rp2,E2,...`, see [What is supported](#what-is-supported)).
+
+The port reproduces imsrg++ number for number (including its conventions and quirks): every piece is
+tested against the C++ code through its Python bindings, and end-to-end runs reproduce the imsrg++
+`.snt` files to 1e-10.  The storage and phase conventions are described in
+[docs/conventions.md](docs/conventions.md), and [docs/porting_map.md](docs/porting_map.md) maps each
+C++ function to its Python counterpart.
+
+## Installation
+
+Requirements: Python >= 3.9, `torch` >= 2.0, `numpy`, `scipy`.  `pytest` and `sympy` are needed to run
+the tests.
+
+### Laptop / workstation
+
+```bash
+git clone <this repository> pyimsrg && cd pyimsrg
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+pip install torch numpy scipy          # CPU or CUDA build of torch, see pytorch.org
+pip install -e ".[test]"               # editable install + pytest, sympy
+pyimsrg help                           # list all parameters and their defaults
+```
+
+### Alliance Canada clusters (Fir, Nibi, Rorqual, Narval, ...)
+
+Use the Alliance wheelhouse (`--no-index`): its `torch` wheels are built with CUDA support and do not
+need a separate CUDA module.
+
+```bash
+module load python/3.11                # 'module avail python' lists the versions
+virtualenv --no-download $HOME/envs/pyimsrg
+source $HOME/envs/pyimsrg/bin/activate
+pip install --no-index --upgrade pip
+pip install --no-index torch numpy scipy
+pip install --no-index pytest sympy    # only to run the tests
+cd $HOME/pyimsrg && pip install --no-deps -e .
+```
+
+Install on a login node, then activate the same environment in the job script (see
+[scripts/slurm_fir.sh](scripts/slurm_fir.sh) and [docs/hpc.md](docs/hpc.md)).  Check that the GPU is
+seen from a compute node with `python -c "import torch; print(torch.cuda.is_available())"`.
+
+## Command-line usage
+
+The command line is the same as imsrg++: a list of `key=value` arguments with the same names, defaults
+and parsing rules (`Parameters.hh`).  Output files (`output/BCH_*` flow file, `*.snt`, ...) get the same
+default names.
+
+```bash
+pyimsrg 2bme=tests/data/N3LO_EMN500_srg2.0_eMax02_hwHO020.me2j file2e1max=2 file2e2max=4 file2lmax=2 \
+        emax=2 hw=20 A=14 reference=N14 valence_space=p-shell method=magnus smax=50
+# -> output/magnus_N14_p-shell_hw2e+01_e2_A14.snt  (matches imsrg++ to ~1e-13)
+
+python -m pyimsrg.cli ...              # equivalent, without the console script
+```
+
+A typical production run with NN + 3N (NO2B) interactions:
+
+```bash
+pyimsrg 2bme=TwBME-HO_NN-only_N3LO_EM500_srg1.80_hw16_emax18_e2max36.me2j.gz \
+        file2e1max=18 file2e2max=36 file2lmax=18 \
+        3bme=NO2B_ThBME_EM1.8_2.0_3NFJmax15_IS_hw16_ms18_36_24.stream.bin 3bme_type=no2b \
+        file3e1max=18 file3e2max=36 file3e3max=24 LECs=EM1.8_2.0 \
+        emax=10 e3max=24 hw=16 A=14 reference=N14 valence_space=p-shell \
+        method=magnus smax=500 dsmax=0.5 omega_norm_max=0.25 freeze_occupations=true \
+        Operators=Rp2,E2 scratch=$SCRATCH/omega device=cuda
+```
+
+pyimsrg-only parameters:
+
+| key       | default | meaning |
+|-----------|---------|---------|
+| `device`  | `$PYIMSRG_DEVICE`, else `auto` | `auto` (CUDA if available, else CPU), `cpu`, `cuda`, `cuda:1`, ... |
+| `verbose` | `true`  | `false` silences the log (the flow file is still written) |
+
+The environment variable `PYIMSRG_DEVICE` sets the default device: for library use (default `cpu`)
+and for runs (default `auto`).  The `device=` parameter of a run overrides it.
+
+### Using the imsrg++ job scripts (goUniversal.py)
+
+Scripts such as `imsrg/work/scripts/goUniversal.py` build a command line `exe key=value ...` and either
+run it or submit it to the scheduler.  To use pyimsrg, point `exe` to the console script of the
+virtual environment and add the device:
+
+```python
+exe = '/home/<user>/envs/pyimsrg/bin/pyimsrg'   # instead of .../imsrg/src/imsrg++
+ARGS['device'] = 'cuda'                          # pyimsrg-only parameter ('auto' also works)
+```
+
+Everything else (`ARGS`, the file names, `call(cmd.split())`) works unchanged; values containing
+several pairs such as `ARGS['file2e1max'] = '18 file2e2max=36 file2lmax=18'` are parsed as imsrg++ does.
+For GPU jobs the batch header has to request a GPU (`#SBATCH --gpus-per-node=h100:1`) and a few CPUs
+instead of 48 OpenMP threads; see [scripts/slurm_fir.sh](scripts/slurm_fir.sh).
+
+## Python API
+
+```python
+from pyimsrg.driver import run
+from pyimsrg.parameters import Parameters
+
+res = run(Parameters(["2bme=tests/data/N3LO_EMN500_srg2.0_eMax02_hwHO020.me2j",
+                      "file2e1max=2", "file2e2max=4", "file2lmax=2", "emax=2", "hw=20",
+                      "A=16", "reference=O16", "valence_space=O16", "smax=50", "device=cpu"]))
+print(res["EHF"], res["E0"])          # -135.3157045  -146.751359317
+# keyword arguments work too: run(emax=2, reference="O16", **{"2bme": "..."})
+```
+
+The building blocks can be used directly:
+
+```python
+from pyimsrg.modelspace import ModelSpace
+from pyimsrg.operator import Operator
+from pyimsrg.io.me2j import read_me2j
+from pyimsrg.observables.basic import trel_op
+from pyimsrg.hartreefock import HartreeFock
+from pyimsrg.solver.magnus import IMSRGSolver
+from pyimsrg.observables.registry import operator_from_string
+
+ms = ModelSpace(2, "O16", "O16")            # emax, reference, valence space (as in imsrg++)
+ms.hbar_omega = 20.0
+ms.set_target_mass(16)
+
+H = Operator(ms)                              # scalar, hermitian, zero-, one- and two-body parts
+read_me2j("tests/data/N3LO_EMN500_srg2.0_eMax02_hwHO020.me2j", H, 2, 4, 2)
+H += trel_op(ms)
+
+hf = HartreeFock(H)
+hf.solve()
+HNO = hf.get_normal_ordered_H()               # normal ordered w.r.t. the HF reference
+
+solver = IMSRGSolver(HNO)
+solver.set_generator("atan")
+solver.set_ds(0.5)                            # the driver sets these from ds_0, dsmax, omega_norm_max;
+solver.set_dsmax(0.5)                         # the solver's own defaults (omega_norm_max=2, as in the
+solver.omega_norm_max = 0.25                  # IMSRGSolver constructor) give a different flow
+solver.smax = 50.0
+solver.solve()
+print(solver.H_s.zero)                        # E0 = -146.751359317
+
+R2 = operator_from_string(ms, "Rp2")          # any name of imsrg_util::OperatorFromString
+```
+
+Other useful entry points: `pyimsrg.commutator.commutator(X, Y)`, `pyimsrg.solver.bch.bch_transform`,
+`pyimsrg.normal_ordering.do_normal_ordering`, `pyimsrg.io.shellmodel.write_tokyo`,
+`pyimsrg.io.no2b.ThreeBodyNO2B`, `pyimsrg.io.miyagi.read_operator2b_miyagi`.
+
+## What is supported
+
+| feature | status |
+|---------|--------|
+| `method` | `magnus`, `NSmagnus`, `HF` |
+| `basis` | `HF`, `oscillator` |
+| 2N input | `fmt2=me2j` (`.me2j`, `.me2j.gz`, `.me2j.bin`) |
+| 3N input | `3bme_type=no2b` (`.stream.bin`, `.me3j`, `.gz`), `no2b_precision`, `freeze_occupations`, `discard_no2b_from_3n` |
+| generators | `white`, `atan`, `imaginary-time`, `wegner`, `qtransfer-atan[_n]`, `shell-model`, `shell-model-atan`, `shell-model-imaginary-time`, `shell-model-wegner`; `denominator_partitioning` (Epstein_Nesbet, Moller_Plesset, MP_isospin), `denominator_delta[_orbit]` |
+| valence spaces | named spaces (`p-shell`, `sd-shell`, ...), references `X<A>`, `custom_valence_space` |
+| output | `valence_file_format=tokyo` (scalar and tensor `.snt`), `nushellx` (scalar only) |
+| operators | `Operators=` with the names of `imsrg_util::OperatorFromString` (`Rp2`, `Rn2`, `Rm2`, `E2`, `M1`, `Fermi`, `GamowTeller`, `HCM_<hw>`, `OBD_...`, ...; `python -c "from pyimsrg.observables import registry; print(registry.supported_names())"`), `OperatorsFromFile` with `input_op_fmt=miyagi` (two-body operators), `write_HO_ops`, `write_HF_ops` |
+| other | `scratch` (Omega on disk), `BetaCM` / `hwBetaCM`, `nucleon_mass_correction`, `emax_unocc`, `lmax`, `eta_criterion` |
+
+Scalar operators (rank 0, isoscalar, even parity) go through the scalar commutators.  Tensor,
+isospin-changing and parity-changing operators (`E2`, `Fermi`, `GamowTeller`, ...) require the tensor
+commutators (`pyimsrg/commutator/tensor.py`) and the reduced normal ordering
+(`pyimsrg/tensor_kernels.py`).  As in imsrg++, a commutator of two tensor operators is not implemented.
+
+Not supported (the run stops with `NotImplementedError` instead of silently doing something else,
+see `driver._check_supported`):
+
+* the flags `IMSRG3`, `imsrg3_n7`, `imsrg3_mp4`, `imsrg3_at_end`, `use_brueckner_bch`, `goose_tank`,
+  `hunter_gatherer`, `perturbative_triples`, `only_2b_omega`, `relativistic_correction`
+  (`driver.UNSUPPORTED_FLAGS`),
+* `method` other than `magnus` / `NSmagnus` / `HF` (`flow`, `brueckner`, `MP3`, ...),
+* `fmt2` other than `me2j` (navratil, oslo, ...), `3bme_type` other than `no2b` (full `.me3j`, mono, ...),
+* `basis=NAT` and the other natural-orbital options,
+* `emax_imsrg`, `e2max_imsrg`, `e3max_imsrg`, `emax_3body_imsrg`,
+* `OperatorsFromFile` with `input_op_fmt=navratil` or three-body files, `OperatorsPT1/RPA/TDA`, `hw_trap`,
+  tensor operators in NuShellX format.
+
+Unknown keys are reported (`Unkown parameter`, same message as imsrg++) and ignored.
+
+## Tests
+
+```bash
+pytest                         # default suite, about 1.5 minutes on a laptop CPU
+pytest --runslow               # + long end-to-end runs (N14 emax 4 with NN+3N)
+pytest -m cpp                  # only the comparisons with the C++ code
+pytest --device cuda           # run everything on the GPU
+```
+
+* `tests/conftest.py` sets `OMP_NUM_THREADS=1` before importing torch: torch and the imsrg++ Python
+  bindings ship different OpenMP runtimes and the process segfaults otherwise.
+* Tests marked `cpp` compare against the imsrg++ bindings `pyIMSRG` (loaded by
+  `tests/reference/cpp_bridge.py`, from `$PYIMSRG_CPP_PATH` or `../imsrg`); they are skipped when the
+  bindings cannot be imported.
+* Tests marked `production` need the production interaction files (directory `$PYIMSRG_INTERACTIONS`,
+  default `/Users/antoinebelley/Documents/TRIUMF/Interactions`) and are skipped when they are absent.
+* The end-to-end tests (`tests/test_golden.py`) compare with imsrg++ outputs stored in
+  `tests/data/golden`, regenerated with `scripts/make_golden.sh [--production]`.
+
+What is covered: Wigner symbols vs sympy, Moshinsky brackets, model spaces and channel tables, operator
+norms and reduced/non-reduced conversion, `.me2j` reading, kinetic energies, scalar normal ordering,
+Hartree-Fock (2N and NN+3N), each scalar and scalar-tensor commutator term on random operators,
+isospin- and parity-changing commutators, reduced normal ordering, every operator of the registry
+(including the 0vbb ones), generators, BCH, MP2, `.snt`/NuShellX writers, parameter parsing, and the
+golden end-to-end runs (O16 single reference, N14 p-shell VS-IMSRG with Rp2/E2/Fermi/GT at emax 2 and,
+with `--runslow`, emax 4 with NN+3N).
+
+## Further documentation
+
+* [docs/conventions.md](docs/conventions.md): orbit order, channels, storage, phases, reduced matrix
+  elements, what lives on the GPU.
+* [docs/porting_map.md](docs/porting_map.md): imsrg++ file/function -> pyimsrg file/function.
+* [docs/hpc.md](docs/hpc.md): GPU runs, memory per emax, scratch directory, Slurm on Fir.
+* `scripts/benchmark.py`: time one commutator / one Magnus step at a given emax on cpu or cuda.
+
+## License and credits
+
+pyimsrg is a translation of imsrg++ by S. R. Stroberg and contributors and is distributed under the same
+license (GPL-2.0-or-later).  Please cite imsrg++ and the IMSRG literature when using it.

@@ -1,0 +1,107 @@
+# Porting map: imsrg++ -> pyimsrg
+
+C++ paths are relative to `imsrg/src`, Python paths to `src/pyimsrg`.  "Verified" means compared with the
+C++ code (Python bindings `pyIMSRG` or the `imsrg++` binary) in `tests/`, to ~1e-10 relative or better.
+
+## Program flow and input
+
+| imsrg++ | pyimsrg | notes |
+|---------|---------|-------|
+| `imsrg++.cc` (`main`) | `driver.py`: `run`, `build_modelspace`, `_check_supported` | same sequence: model space, interaction, HF, normal ordering, Magnus (core then valence), re-normal-ordering w.r.t. the core, `.snt`/`.int` output, operators |
+| `Parameters.hh` (`Parameters`, `DefaultFlowFile`, `DefaultIntFile`) | `parameters.py`: `Parameters`, `default_flowfile`, `default_intfile` | same keys, defaults and `istringstream` parsing quirks; extra keys `device`, `verbose`. Verified (file names incl. `setprecision(0)` of hw) |
+| command line `imsrg++ key=value ...` | `cli.py`: `main` (console script `pyimsrg`) | |
+| `PhysicalConstants.hh` | `physconst.py` | same values |
+| `IMSRGProfiler.cc` | `config.py`: `Profiler` | timers/counters only |
+
+## Model space and operators
+
+| imsrg++ | pyimsrg | notes |
+|---------|---------|-------|
+| `ModelSpace.cc`: `ModelSpace(emax, ref, valence)`, `Init`, `GetOrbitsAZ`, `SetReference`, `ValenceSpaces`, `String2Qnumbers` | `modelspace.py`: `ModelSpace`, `init`, `get_orbits_AZ`, `set_reference_occupations`, `set_reference_to_core`, `string_to_qnumbers` | verified (orbits, occupations, core/valence/q classes, channels, kets) |
+| `TwoBodyChannel.cc`: `TwoBodyChannel`, `TwoBodyChannel_CC`, `GetLocalIndex` | `modelspace.py`: `TwoBodyChannel`, `ms.channels`, `ms.cc_channels`, `ms.ket_local`, `ms.cc_local` | dense lookup tables instead of maps |
+| `ModelSpace::GetTwoBodyChannelIndex`, `phase` in `GetTBME` | `modelspace.channel_index`, `ms.pair_channel`, `ms.pair_phase`, `ms.cc_pair_channel` | |
+| `Operator.cc`: `Operator`, `operator+=` ..., `Erase`, `Norm`, `OneBodyNorm`, `TwoBodyNorm`, `MakeReduced`, `MakeNotReduced`, `Symmetrize/AntiSymmetrize` | `operator.py`: `Operator`, arithmetic, `axpy`, `erase`, `norm`, `one_body_norm`, `two_body_norm`, `make_reduced`, `make_not_reduced`, `symmetrize_one_body` | verified (norms, reduced/non-reduced) |
+| `Operator::SetUpOneBodyChannels` | `ModelSpace.one_body_structure`, `one_body_mask` | |
+| `TwoBodyME.cc`: storage (`MatEl`), `GetTBME_J_norm`, `GetTBME_J`, `Norm`, `Set_pn_TBME_from_iso` | `operator.py`: `BlockLayout`, `TwoBodyME` (flat tensor), `get_tbme_norm`, `get_tbme`, `norm_weight_vector`; `io/me2j._set_pn_from_iso` | |
+| `Operator::DoNormalOrdering2`, `UndoNormalOrdering`, `DoNormalOrderingCore`, `UndoNormalOrderingCore` | `normal_ordering.py`: `normal_order`, `do_normal_ordering`, `undo_normal_ordering`, `do/undo_normal_ordering_core` | scalar and non-reduced: verified; reduced (tensor) branch delegates to `tensor_kernels.reduced_no_contraction` |
+| `Operator::GetMP2_Energy` | `solver/magnus.py`: `mp2_energy` | verified |
+
+## Commutators (IMSRG(2))
+
+| imsrg++ (`Commutator/Commutator.cc`) | pyimsrg | notes |
+|---------|---------|-------|
+| `Commutator::Commutator` (dispatch, reduced/non-reduced handling) | `commutator/__init__.py`: `commutator` | |
+| `CommutatorScalarScalar` | `commutator/scalar.py`: `commutator_scalar_scalar` | verified |
+| `comm110ss`, `comm220ss`, `comm111ss` | `commutator/scalar.py`: same names | verified per term, random operators, hermitian and anti-hermitian |
+| `comm121ss` | `commutator/scalar.py`: `comm121ss` (uses `kernels.Contraction12`) | verified |
+| `comm122ss` | `commutator/scalar.py`: `comm122ss`, `Lifted1b` (one-body operator lifted to sparse two-body matrices) | verified |
+| `comm222_pp_hh_221ss` (with `ConstructScalarMpp_Mhh`) | `commutator/scalar.py`: `comm222_pp_hh_221ss` | verified |
+| `comm222_phss`, `DoPandyaTransformation_SingleChannel_XandY`, `AddInversePandyaTransformation` | `commutator/pandya.py`: `comm222_phss`, `pandya_forward` (`ForwardList`), `add_inverse_pandya` (`InverseList`) | verified; all channels in one flat element list, loop over intermediate J only |
+| per-element 6j / channel / phase lookups (`AngMom` cache, `GetTBME`) | `commutator/tables.py`: `DeviceTables` (dense 6j, ket/channel/phase tables), `LayoutTables`, `scalar_tbme_gather` | 6j entries < 1e-8 set to zero as in imsrg++ |
+| `CommutatorScalarTensor` and `comm111st`, `comm121st`, `comm122st`, `comm222_pp_hh_221st`, `comm222_phst` (`Commutator/TensorCommutators.cc`), `DoTensorPandyaTransformation`, `AddInverseTensorPandyaTransformation` | `commutator/tensor.py`: `commutator_scalar_tensor`, `commutator_scalar_scalar_general` | verified against the C++ term functions (~1e-14) and the E2/Fermi/GT `.snt` goldens |
+| tensor normal ordering (reduced branch of `DoNormalOrdering2`) | `tensor_kernels.py`: `reduced_no_contraction` | verified (~1e-14); see conventions.md for the anti-hermitian diagonal |
+| IMSRG(3) (`IMSRG3Commutators.cc`, `Commutator232.cc`), `FactorizedDoubleCommutator.cc`, `DaggerCommutators.cc` | not ported | rejected by `_check_supported` |
+
+Shared building blocks without a single C++ counterpart: `kernels.py` (`Contraction12`: the
+`sum_ab M_ab sum_J (2J+1)/(2j_i+1) Y^J(ia,jb)` contraction used by `comm121ss`, normal ordering and the
+HF monopole; `tbme_flat_index`; `block_id_table`; `diag_ket_entries`).
+
+## Solver
+
+| imsrg++ | pyimsrg | notes |
+|---------|---------|-------|
+| `Generator.cc`: `Generator::Update`, `ConstructGenerator_SingleRef`, `ConstructGenerator_ShellModel`, `Get1bDenominator`, `Get2bDenominator`, `SetDenominatorPartitioning`, `SetDenominatorDeltaOrbit` | `solver/generator.py`: `Generator.update`, `_set_1b`, `_set_2b`, `denom1b`, `denom2b`, `set_denominator_partitioning`; `_white`, `_atan`, `_imaginary_time`, `_wegner`, `_qtransfer_atan` | verified for all single-reference and shell-model types and partitionings |
+| `GetTBMEmonopole` (Epstein-Nesbet denominators) | `solver/generator.py`: `monopole_matrix` | |
+| `BCH.cc`: `BCH::Standard_BCH_Transform`, `BCH::BCH_Product` | `solver/bch.py`: `bch_transform`, `bch_product` | verified; same thresholds and Bernoulli series |
+| `IMSRGSolver.cc`: `Solve`, `Solve_magnus_euler`, `NewOmega`, `Transform`, `WriteFlowStatus(Header)`, `CleanupScratch` | `solver/magnus.py`: `IMSRGSolver.solve`, `solve_magnus_euler`, `new_omega`, `transform`, `write_flow_status(_header)`, `cleanup_scratch` | verified end to end (flow tables and `.snt` files); `scratch` Omegas as `.npz` |
+| `IMSRGSolver::Solve_flow_euler`, `Solve_flow_RK4`, `Solve_ode_adaptive`, `Solve_ode_magnus`, `Solve_magnus_backoff`, `Solve_magnus_modified_euler`, `Transform_Partial`, `CalculatePerturbativeTriples` | not ported | `method=flow/brueckner/...` rejected |
+
+## Hartree-Fock and three-body forces
+
+| imsrg++ | pyimsrg | notes |
+|---------|---------|-------|
+| `HartreeFock.cc`: `Solve`, `Diagonalize`, `UpdateF`, `UpdateDensityMatrix`, `UpdateDensityMatrix_DIIS`, `FillLowestOrbits`, `ReorderCoefficients`, `CalcEHF`, `CheckConvergence`, `UpdateReference`, `PrintSPE` | `hartreefock.py`: `HartreeFock.solve`, `diagonalize`, `update_F`, `update_density_matrix`, `update_density_matrix_DIIS`, `fill_lowest_orbits`, `reorder_coefficients`, `calc_EHF`, `check_convergence`, `update_reference`, `print_spe` | verified (EHF, SPEs, normal-ordered H), with and without 3N |
+| `HartreeFock::BuildMonopoleV` | `HartreeFock.build_monopole_v` (via `kernels.Contraction12`) | |
+| `HartreeFock::BuildMonopoleV3`, `SetUpMonopoleV3Keys` | `io/no2b.py`: `ThreeBodyNO2B.build_monopole`, `monopole_contract` | |
+| `HartreeFock::GetNormalOrderedH` (incl. the NO2B 3N part `V3NO`) | `HartreeFock.get_normal_ordered_H`, `ThreeBodyNO2B.no2b_channel` | NN+3N golden values (EHF, e3hf) reproduced |
+| `HartreeFock::TransformToHFBasis` | `HartreeFock.transform_to_hf_basis` | |
+| `basis=oscillator` path in `imsrg++.cc` | `HartreeFock.get_normal_ordered_H_oscillator` | |
+| `ThreeBodyME/ThreeBodyStorage_no2b.cc`: `ReadFile`, `CountME`, `GetME_iso_no2b`, `GetME_pn_no2b` | `io/no2b.py`: `ThreeBodyNO2B`, `count_me`, `_ValueReader`, `iso_coeff` | only the file prefix needed for emax/e3max is read; `no2b_precision` |
+| other 3N storages (`ThreeBodyStorage_iso/pn/mono`, `Jacobi3BME.cc`), `GetTransformed3B` | not ported | |
+
+## File I/O
+
+| imsrg++ (`ReadWrite.cc`) | pyimsrg | notes |
+|---------|---------|-------|
+| `ReadBareTBME_Darmstadt`, `ReadBareTBME_Darmstadt_from_stream` (text, gz, bin) | `io/me2j.py`: `read_me2j`, `enumerate_me2j`, `file_orbits` | verified |
+| `ReadOperator2b_Miyagi` | `io/miyagi.py`: `read_operator2b_miyagi` | |
+| `WriteTokyo` | `io/shellmodel.py`: `write_tokyo` | verified, byte identical except the version line |
+| `WriteTensorTokyo` | `io/shellmodel.py`: `write_tensor_tokyo` | verified for random tensor operators |
+| `WriteNuShellX_int` (`WriteNuShellX_intfile`), `WriteNuShellX_sps` | `io/shellmodel.py`: `write_nushellx_int`, `write_nushellx_sps` | verified (the `.sp` file lacks the final empty line of imsrg++, known) |
+| other readers/writers (Navratil, Oslo, `.me3j` full, `WriteOperatorHuman`, binary operators, ...) | not ported | |
+
+## Angular momentum
+
+| imsrg++ (`AngMom.cc`, `AngMomCache.cc`) | pyimsrg (`angmom/`) | notes |
+|---------|---------|-------|
+| `AngMom::SixJ`, `NineJ`, `NormNineJ`, `ThreeJ`, `CG`, `Triangle`, `phase` | `wigner.py`: `sixj`, `ninej`, `norm_ninej`, `threej`, `cg`, `triangle`, `phase` (exact, cached); `sixj2`, `ninej2`, `threej2` (doubled integer arguments); `sixj_array` (vectorized) | verified vs sympy |
+| `AngMom::Moshinsky`, `ModelSpace::GetMoshinsky` | `moshinsky.py`: `moshinsky` | verified vs imsrg++ |
+| `AngMomCache` (6j cache) | `commutator/tables.py`: `DeviceTables.sixj`, `observables/twobody.py`: `sixj_table_k` | |
+
+## Observables (`imsrg_util/imsrg_util.cc`)
+
+| imsrg++ | pyimsrg | notes |
+|---------|---------|-------|
+| `OperatorFromString` | `observables/registry.py`: `operator_from_string`, `supported_names` | same names and argument parsing |
+| `KineticEnergy_Op`, `TCM_Op`, `Trel_Op` | `observables/basic.py`: `kinetic_energy_op`, `tcm_op`, `trel_op`, `p1p2_tbme` | verified |
+| `Trel_Masscorrection_Op`, `R2CM_Op`, `Rp2_corrected_Op`, `Rn2_corrected_Op`, `Rm2_corrected_Op`, `R2_2body_Op`, `HCM_Op`, `J2Op`, `Isospin2_Op`, `TzSquared_Op`, `Calculate_r1r2` | `observables/twobody_ops.py`: `trel_masscorrection_op`, `r2cm_op`, `rp2_corrected_op`, `rn2_corrected_op`, `rm2_corrected_op`, `r2_2body_op`, `hcm_op`, `vcm_op`, `j2_op`, `isospin2_op`, `tz_squared_op`; `observables/twobody.py`: `r1r2_tbme`, `scalar_product_tbme` | |
+| `RSquaredOp`, `R2_1body_Op`, `E0Op`, `RpSpinOrbitCorrection`, `LdotS_Op`, `ElectricMultipoleOp`, `NeutronElectricMultipoleOp`, `MagneticMultipoleOp_pn`, `MultipoleResponseOp`, `IVDipoleOp`, `ISDipoleOp`, `AllowedFermi_Op`, `AllowedGamowTeller_Op`, `Sigma_Op_pn`, `NumberOp`, `NumberOpAlln`, `NumberOpRef`, `OneBodyDensity` | `observables/onebody.py`: `rsquared_op`, `r2_1body_op`, `e0_op`, `rp_spin_orbit_correction`, `ldots_op`, `electric_multipole_op`, `magnetic_multipole_op`, `multipole_response_op`, `iv_dipole_op`, `is_dipole_op`, `allowed_fermi_op`, `allowed_gamow_teller_op`, `sigma_op`, `number_op`, `number_op_alln`, `number_op_ref`, `one_body_density` | |
+| `RadialIntegral`, `RadialIntegral_RpowK`, HO wave functions | `observables/ho.py`: `radial`, `radial_deriv`, `radial_integral`, `r_power_integral`, `grad_reduced_matrix`, `r_reduced_matrix`, `spin_orbit_coupled_reduced` | |
+| `M0nu.cc` (`M0nu*`, `DGT*` operators) | `observables/m0nu.py`, `observables/pwd.py` | verified against `OperatorFromString` (~1e-13); `DGTRLocal` at emax >= 8 limited by imsrg++ round-off |
+
+## Testing infrastructure
+
+| imsrg++ | pyimsrg |
+|---------|---------|
+| `UnitTest.cc` (`RandomOp`, commutator checks) | `tests/` (pytest), using `UnitTest.RandomOp` through `tests/reference/cpp_bridge.py` |
+| `pyIMSRG.cc` (pybind11 bindings) | used as the reference implementation in the tests (`cpp_to_numpy`, `numpy_to_cpp`, `max_diff`) |

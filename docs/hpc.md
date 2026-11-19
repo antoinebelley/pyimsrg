@@ -1,0 +1,158 @@
+# Running pyimsrg on GPUs and clusters
+
+## Choosing the device
+
+`device=auto` (the default of a run) uses the first CUDA GPU if torch sees one and the CPU otherwise;
+`device=cpu`, `device=cuda`, `device=cuda:1` force a choice.  The environment variable `PYIMSRG_DEVICE`
+replaces the default of `device=` for runs, and sets the device at import for library use (default `cpu`;
+`config.set_device(...)` changes it).
+
+Everything inside the flow (operators, commutators, generator, BCH, normal ordering, the HF basis
+transformation) runs on the device in **float64**; see [conventions.md](conventions.md#what-lives-where-gpu-vs-host)
+for what stays on the host.  Use data-center GPUs with full FP64 throughput (H100, A100, V100);
+consumer and many workstation GPUs run FP64 at 1/32-1/64 of their FP32 speed and are not faster than a
+good CPU for this code.
+
+pyimsrg uses one device per run.  Run independent calculations (different nuclei, hw, emax) as
+separate jobs, one GPU each.
+
+## Memory
+
+The size of one scalar two-body operator (all `(ch, ch)` blocks, float64) is set by `emax`
+(`e2max = 2 emax`):
+
+| emax | orbits | channels | largest channel | one 2b operator | Pandya `Z_bar` (comm222_phss) | dense 6j table |
+|-----:|-------:|---------:|----------------:|----------------:|------------------------------:|---------------:|
+|  4   |  30 |  55 |   84 | 0.5 MB  | 2 MB    | <1 MB  |
+|  6   |  56 |  79 |  265 | 7 MB    | 21 MB   | 4 MB   |
+|  8   |  90 | 103 |  648 | 56 MB   | 155 MB  | 17 MB  |
+| 10   | 132 | 127 | 1341 | 0.29 GB | 0.80 GB | 57 MB  |
+| 12   | 182 | 151 | 2483 | 1.2 GB  | 3.2 GB  | 0.15 GB |
+| 14   | 240 | 175 | 4234 | 3.9 GB  | 10.6 GB | 0.36 GB |
+
+(sizes from the Python model space; they do not depend on the reference or on e3max).
+
+What is alive during a Magnus run:
+
+* **operators**: `H(0)`, the Hamiltonian saved at the last new Omega, `H(s)`, `eta`, the current
+  Omega, and the temporaries of `bch_product` / `bch_transform` (sum, nested commutator, new
+  commutator, the result `Z` inside the commutator): about **8-10 operators** at the peak;
+* **cached index structures** built on the first commutator and kept for the run (device tables,
+  norm weights, contraction and Pandya index lists, `Lifted1b`): about **3.5-4 operators** worth
+  (measured at emax 8);
+* **transient work arrays** in `comm222_phss`: the cross-coupled `Z_bar` of the table above (one
+  preallocated buffer), plus `X_bar`, `Y_bar` (small) and chunked element lists (`CHUNK = 4M`
+  elements, ~1-2 GB independent of emax);
+* **all previous Omegas** if `scratch` is not set (one operator each; with `omega_norm_max=0.25`
+  a run accumulates tens of them).
+
+Estimate for a GPU run with `scratch` set: (14 to 24) x (one operator) + `Z_bar` + ~2 GB.
+The lower end counts the operators and caches above; the upper end extrapolates the CPU measurements
+below, which also include host-side temporaries (numpy index lists built on the first commutator) that
+live in host memory on a GPU run.  This gives **7-10 GB at emax 10, 22-34 GB at emax 12 and 70-110 GB
+at emax 14**.  These are estimates, not GPU measurements (pyimsrg was developed without access to a
+GPU): measure your case with `scripts/benchmark.py --emax N --device cuda`, which prints
+`torch.cuda.max_memory_allocated`, and extrapolate with a factor ~3.3 per emax step of 2 (emax 12 ->
+14).  emax 12 fits comfortably on an 80 GB H100; emax 14 is at or beyond the limit of one H100 with the
+current memory layout.
+
+Measured on a laptop CPU (Intel i9-9980HK, 8 torch threads; peak resident memory, Python and torch
+take ~0.35 GB of it):
+
+| | emax 8 | emax 10 |
+|---|---:|---:|
+| one scalar commutator `[eta, H]` (H, eta, Z alive) | 2.7 GB | 8.1 GB |
+| of which `comm222_phss` alone (increase) | 2.1 GB | 5.5 GB |
+| of which `comm222_pp_hh_221ss` alone (increase) | 0.3 GB | 1.4 GB |
+| `comm122ss`, `comm121ss`, `comm111ss` (increase) | < 0.15 GB | |
+
+`comm222_phss` is also most of the commutator time (about 85% at emax 8-10).  If memory is
+tight, the chunk size of its flat element lists can be lowered before the run
+(`pyimsrg.commutator.pandya.CHUNK = 1 << 20`) at some cost in speed.
+
+Host memory: interaction files are read on the host.  Only the part of a `.me2j` / NO2B file needed for
+`emax` / `e3max` is read, but the NO2B 3N matrix elements and the `.me2j` arrays stay in host memory
+during Hartree-Fock; request host memory accordingly (the Slurm template asks for 128 GB).
+
+### Omega on disk: `scratch=`
+
+With `scratch=/path/to/dir` each completed Omega is written to `dir/OMEGA_<pid><n>.npz` (one operator,
+host copy) instead of staying on the device, exactly as `scratch` works in imsrg++.  The files are read
+back when operators are transformed and are deleted at the end of the run.  Use it for emax >= 10 and
+whenever `Operators=` is set.  Put it on `$SCRATCH` (or on `$SLURM_TMPDIR`, node-local and faster, if
+it has room: tens of Omegas x 1.2 GB at emax 12).
+
+## Timing
+
+`scripts/benchmark.py` times the first commutator (which also builds the cached tables), the following
+commutators, and one Magnus step (generator + BCH product + BCH transform):
+
+```bash
+python scripts/benchmark.py --emax 10 --device cuda
+python scripts/benchmark.py --emax 6 --device cpu --threads 8 --profile
+python scripts/benchmark.py --emax 8 --2bme H.me2j.gz --file2e1max 18 --file2e2max 36 --file2lmax 18
+```
+
+Without `--2bme` it uses random operators with the right symmetries (fast to set up at any emax).
+Measured on a laptop CPU (Intel i9-9980HK, 8 threads, torch 2.2, random scalar operators, O16), with
+imsrg++ on the same machine and operators for comparison (pyIMSRG `Commutator`, `OMP_NUM_THREADS=8`):
+
+| emax | pyimsrg, one commutator | first commutator (incl. setup) | imsrg++, one commutator |
+|-----:|------------------------:|-------------------------------:|------------------------:|
+| 4  | 0.04 s | 0.08 s | < 0.01 s |
+| 6  | 0.32 s | 0.55 s | 0.06 s |
+| 8  | 2.5 s  | 3.7 s  | 0.59 s |
+| 10 | 12.5 s | 18 s   | 3.0 s  |
+
+On a CPU pyimsrg is about 4x slower than imsrg++ at emax 8-10; the GPU is the intended target.  The
+time is dominated by `comm222_phss` (86% at emax 10), and within it by the inverse Pandya
+transformation: a sequence of memory-bound gathers over every (matrix element, J') pair, which is
+what GPUs do well.  A Magnus step costs a few commutators (the generator update is negligible); a full
+flow takes a few hundred steps.  GPU timings have not been measured yet: please add them here.
+
+Possible further speed-ups, not done: fusing the gathers of the Pandya transformations with
+`torch.compile` (or a custom kernel), and computing the inverse transformation once per orbit
+quadruple for all J (each Z_bar element is currently gathered once per J).
+
+## Slurm on Fir
+
+[scripts/slurm_fir.sh](../scripts/slurm_fir.sh) is a template for one H100:
+
+```bash
+sbatch scripts/slurm_fir.sh                                     # defaults: N14 p-shell, emax 10, NN+3N
+sbatch --time=24:00:00 scripts/slurm_fir.sh emax=12 Operators=Rp2,E2
+```
+
+It loads `python/3.11`, activates the virtual environment from the README, sets `device=cuda` and a
+per-job `scratch` directory, and passes any extra `key=value` to `pyimsrg` (a later value overrides an
+earlier one).  The essential lines are:
+
+```bash
+#SBATCH --gpus-per-node=h100:1
+#SBATCH --cpus-per-task=12
+#SBATCH --mem=128G
+module load python/3.11
+source $HOME/envs/pyimsrg/bin/activate
+export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
+srun pyimsrg <key=value ...> scratch=$HOME/scratch/pyimsrg_omega/$SLURM_JOB_ID device=cuda
+```
+
+To reuse a `goUniversal.py` workflow, set `exe` to the `pyimsrg` console script, add
+`ARGS['device'] = 'cuda'`, and replace its `#SBATCH` header by the GPU lines above (one GPU and a
+few CPUs instead of 48 OpenMP threads and 187 GB).
+
+Before production, check the installation on a GPU node:
+
+```bash
+salloc --gpus-per-node=h100:1 --cpus-per-task=4 --mem=32G --time=1:00:00
+module load python/3.11 && source $HOME/envs/pyimsrg/bin/activate
+cd pyimsrg && pytest --device cuda    # tests needing pyIMSRG skip if it is not built there
+```
+
+## Notes
+
+* `OMP_NUM_THREADS` controls the host-side threads (file reading, HF, 3N).  On a GPU node a few
+  threads are enough.  When the imsrg++ Python bindings are loaded in the same process (tests only),
+  it must be 1, otherwise the two OpenMP runtimes crash.
+* Results on the GPU are expected to agree with the CPU to rounding (same float64 algorithms, different
+  summation order); `pytest --device cuda` checks every component against imsrg++.

@@ -1,0 +1,508 @@
+"""Three-body matrix elements in the NO2B format (port of ThreeBodyStorage_no2b).
+
+File format (Miyagi's NO2B, .stream.bin / .me3j / .gz):  isospin-coupled
+elements <(ab)Jab Tab, c; T | V | (de)Jab Tde, f; T>, already summed over the
+total J with weight (2J+1).  Loop order in the file:
+
+    i1; i2<=i1; i3; i4<=i1; i5<=i4; i6 (l6=l3, j6=j3);  J;  (T12,T45,T3) in 5 combos
+
+Only the prefix of the file needed for the model-space emax is read.
+
+Storage mirrors imsrg++: channels (J2, P2, J1=j_c, P1, T3), states
+(a<=b, c, Tab) [the (b,a) ordering gives a phase], packed symmetric matrices.
+
+Two contractions are provided (they are all that HF + the NO2B approximation need):
+  * ``monopole_contract(rho)``  -> V3_ij = sum rho_ab rho_cd Vmon3(a c i; b d j), used in the Fock matrix
+  * ``no2b_channel(tbc, rho)``  -> V3NO^J_(pq),(p'q') = sum_ab rho_ab V(p q a; p' q' b; J)/(2J+1) /norms
+"""
+import gzip
+import math
+import os
+from functools import lru_cache
+
+import numpy as np
+
+from ..angmom.wigner import cg
+from ..config import log
+
+ISO_COMBOS = [(0, 0, 1), (0, 1, 1), (1, 0, 1), (1, 1, 1), (1, 1, 3)]  # (T12, T45, 2T3)
+
+
+def iso_orbits(emax, lmax):
+    """List of (n, l, 2j, e) in the standard order used by the NO2B files."""
+    orbs = []
+    for e in range(emax + 1):
+        for l in range(e % 2, min(e, lmax) + 1, 2):
+            n = (e - l) // 2
+            for j2 in range(abs(2 * l - 1), 2 * l + 2, 2):
+                orbs.append((n, l, j2, e))
+    return np.array(orbs, dtype=np.int64).reshape(-1, 4)
+
+
+def _file_iterator(orbs, Emax, E2max, E3max, emax_ms):
+    """Yield, in file order, arrays (i1..i6, J, T12, T45, T3) for blocks of the file (chunked over i1, i2)."""
+    N = len(orbs)
+    n, l, j, e = orbs[:, 0], orbs[:, 1], orbs[:, 2], orbs[:, 3]
+    partners = [np.nonzero((j == j[i3]) & (l == l[i3]))[0] for i3 in range(N)]
+    for i1 in range(N):
+        if e[i1] > emax_ms or e[i1] > Emax:
+            continue
+        # (i4, i5) pairs with i4 <= i1, i5 <= i4, lexicographic
+        i4s, i5s = np.tril_indices(i1 + 1)
+        ok = (e[i4s] <= Emax) & (e[i5s] <= Emax) & (e[i4s] + e[i5s] <= E2max)
+        i4s, i5s = i4s[ok], i5s[ok]
+        for i2 in range(i1 + 1):
+            if e[i2] > Emax or e[i1] + e[i2] > E2max:
+                continue
+            blocks = []
+            for i3 in range(N):
+                if (e[i3] > Emax or e[i2] + e[i3] > E2max or e[i1] + e[i3] > E2max
+                        or e[i1] + e[i2] + e[i3] > E3max):
+                    continue
+                p6 = partners[i3]
+                p6 = p6[e[p6] <= Emax]
+                if len(p6) == 0 or len(i4s) == 0:
+                    continue
+                I4 = np.repeat(i4s, len(p6))
+                I5 = np.repeat(i5s, len(p6))
+                I6 = np.tile(p6, len(i4s))
+                ok = ((e[I4] + e[I6] <= E2max) & (e[I5] + e[I6] <= E2max) & (e[I4] + e[I5] + e[I6] <= E3max)
+                      & ((l[i1] + l[i2] + l[i3]) % 2 == (l[I4] + l[I5] + l[I6]) % 2))
+                if not ok.any():
+                    continue
+                I4, I5, I6 = I4[ok], I5[ok], I6[ok]
+                blocks.append((np.full(len(I4), i3), I4, I5, I6))
+            if not blocks:
+                continue
+            I3 = np.concatenate([b[0] for b in blocks])
+            I4 = np.concatenate([b[1] for b in blocks])
+            I5 = np.concatenate([b[2] for b in blocks])
+            I6 = np.concatenate([b[3] for b in blocks])
+            Jmin = np.maximum(np.abs(j[i1] - j[i2]), np.abs(j[I4] - j[I5])) // 2
+            Jmax = np.minimum(j[i1] + j[i2], j[I4] + j[I5]) // 2
+            nJ = np.maximum(Jmax - Jmin + 1, 0)
+            sel = nJ > 0
+            I3, I4, I5, I6, Jmin, nJ = I3[sel], I4[sel], I5[sel], I6[sel], Jmin[sel], nJ[sel]
+            if len(I3) == 0:
+                continue
+            rep = nJ * 5
+            R3, R4, R5, R6 = (np.repeat(x, rep) for x in (I3, I4, I5, I6))
+            pos = np.arange(rep.sum()) - np.repeat(np.cumsum(rep) - rep, rep)
+            J = np.repeat(Jmin, rep) + pos // 5
+            iso = pos % 5
+            yield i1, i2, R3, R4, R5, R6, J, iso
+
+
+def count_me(orbs, Emax, E2max, E3max, emax_ms):
+    """Number of elements to read (ThreeBodyStorage_no2b::CountME)."""
+    N = len(orbs)
+    l, j, e = orbs[:, 1], orbs[:, 2], orbs[:, 3]
+    partners = [np.nonzero((j == j[i3]) & (l == l[i3]))[0] for i3 in range(N)]
+    total = 0
+    for i1 in range(N):
+        if e[i1] > emax_ms or e[i1] > Emax:
+            continue
+        i4s, i5s = np.tril_indices(i1 + 1)
+        ok = (e[i4s] <= Emax) & (e[i5s] <= Emax) & (e[i4s] + e[i5s] <= E2max)
+        i4s, i5s = i4s[ok], i5s[ok]
+        e45, l45 = e[i4s] + e[i5s], l[i4s] + l[i5s]
+        for i2 in range(i1 + 1):
+            if e[i2] > Emax or e[i1] + e[i2] > E2max:
+                continue
+            nJ45 = (np.minimum(j[i1] + j[i2], j[i4s] + j[i5s])
+                    - np.maximum(abs(j[i1] - j[i2]), np.abs(j[i4s] - j[i5s]))) // 2 + 1
+            nJ45 = np.maximum(nJ45, 0)
+            for i3 in range(N):
+                if (e[i3] > Emax or e[i2] + e[i3] > E2max or e[i1] + e[i3] > E2max
+                        or e[i1] + e[i2] + e[i3] > E3max):
+                    continue
+                p6 = partners[i3]
+                p6 = p6[e[p6] <= Emax]
+                if len(p6) == 0:
+                    continue
+                e6 = e[p6][None, :]
+                ok = ((e[i4s][:, None] + e6 <= E2max) & (e[i5s][:, None] + e6 <= E2max) & (e45[:, None] + e6 <= E3max)
+                      & (((l[i1] + l[i2] + l[i3]) % 2) == ((l45[:, None] + l[p6][None, :]) % 2)))
+                total += int(np.sum(nJ45[:, None] * ok)) * 5
+    return total
+
+
+class _ValueReader:
+    """Sequential access to the matrix elements of a NO2B file."""
+
+    def __init__(self, filename, mode, dtype, n_total):
+        self.mode = mode
+        self.dtype = dtype
+        self.pos = 0
+        self.n_total = n_total
+        if mode == "bin":
+            nfile = os.path.getsize(filename) // np.dtype(dtype).itemsize
+            self.n_total = min(n_total, nfile)
+            self.mm = np.memmap(filename, dtype=dtype, mode="r", shape=(nfile,))
+        else:
+            opener = gzip.open if mode == "gz" else open
+            self.f = opener(filename, "rt")
+            self.f.readline()
+            self.buf = np.zeros(0)
+
+    def take(self, n):
+        if self.mode == "bin":
+            out = np.zeros(n)
+            m = max(0, min(n, self.n_total - self.pos))
+            out[:m] = self.mm[self.pos:self.pos + m]
+            self.pos += n
+            return out
+        while len(self.buf) < n:
+            line = self.f.readline()
+            if not line:
+                break
+            toks = line.split()
+            if toks:
+                self.buf = np.concatenate([self.buf, np.array(toks, dtype=np.float64)])
+        out = np.zeros(n)
+        m = min(n, len(self.buf))
+        out[:m] = self.buf[:m]
+        self.buf = self.buf[m:]
+        self.pos += n
+        return out.astype(self.dtype).astype(np.float64)
+
+
+@lru_cache(maxsize=None)
+def _iso_cg(t1, t2, T12):
+    """<1/2 t1/2, 1/2 t2/2 | T12 (t1+t2)/2>  for tz2 values t1, t2."""
+    return cg(0.5, t1 / 2, 0.5, t2 / 2, T12, (t1 + t2) / 2)
+
+
+@lru_cache(maxsize=None)
+def _iso_cg3(T12, tz12, t3, T3x2):
+    """<T12 tz12/2, 1/2 t3/2 | T3x2/2 (tz12+t3)/2>."""
+    return cg(T12, tz12 / 2, 0.5, t3 / 2, T3x2 / 2, (tz12 + t3) / 2)
+
+
+def iso_coeff(ta, tb, tc, T12, T3x2):
+    """Isospin Clebsch-Gordan product coupling three nucleons with tz2 = ta,tb,tc to (T12, T3)."""
+    if abs(ta + tb) > 2 * T12:
+        return 0.0
+    return _iso_cg(ta, tb, T12) * _iso_cg3(T12, ta + tb, tc, T3x2)
+
+
+class ThreeBodyNO2B:
+    def __init__(self, ms, filename, file_emax, file_e2max, file_e3max, file_lmax=None, precision="single"):
+        self.ms = ms
+        self.filename = filename
+        self.emax = ms.emax
+        self.e2max = ms.e2max
+        self.e3max = ms.e3max
+        self.lmax = min(ms.emax, ms.lmax)
+        self.dtype = np.float16 if precision == "half" else np.float32
+        self.orbs = iso_orbits(self.emax, self.lmax)
+        self.norb = len(self.orbs)
+        self.nlj2idx = {(int(o[0]), int(o[1]), int(o[2])): i for i, o in enumerate(self.orbs)}
+        self._build_channels()
+        file_lmax = file_emax if file_lmax is None else file_lmax
+        if file_e2max < 0:
+            raise ValueError("file3e2max must be given for no2b files (it has no default in imsrg++ either)")
+        self._read(filename, file_emax, file_e2max, file_e3max, file_lmax)
+        self._rho_key = None
+        self._no2b_cache = {}
+        self._vmon3 = None
+
+    # ------------------------------------------------------------------ channels
+    def _build_channels(self):
+        o = self.orbs
+        N = self.norb
+        n, l, j, e = o[:, 0], o[:, 1], o[:, 2], o[:, 3]
+        emax, e2max, e3max, lmax = self.emax, self.e2max, self.e3max, self.lmax
+        J2max = min(2 * lmax + 1, e2max + 1)
+        self.channels = []           # list of dict(J2,P2,J1,P1,T3, a,b,c,T (arrays), ndim, offset)
+        self.chan_index = {}
+        keys, idxs, phs = [], [], []
+        off = 0
+        for J2 in range(J2max + 1):
+            for P2 in (0, 1):
+                for J1 in range(1, 2 * lmax + 2, 2):
+                    for P1 in (0, 1):
+                        for T3 in (1, 3):
+                            A, B, C, T, PH = [], [], [], [], []
+                            for ia in range(N):
+                                if e[ia] > emax:
+                                    continue
+                                for ib in range(ia, N):
+                                    if e[ib] > emax or e[ia] + e[ib] > e2max:
+                                        continue
+                                    if not (abs(j[ia] - j[ib]) <= 2 * J2 <= j[ia] + j[ib]):
+                                        continue
+                                    if (l[ia] + l[ib]) % 2 != P2:
+                                        continue
+                                    for ic in range(N):
+                                        if j[ic] != J1 or l[ic] % 2 != P1 or e[ic] > emax:
+                                            continue
+                                        if e[ia] + e[ic] > e2max or e[ib] + e[ic] > e2max or e[ia] + e[ib] + e[ic] > e3max:
+                                            continue
+                                        for T2 in (0, 1):
+                                            if not (abs(2 * T2 - 1) <= T3 <= 2 * T2 + 1):
+                                                continue
+                                            if (J2 + T2) % 2 == 0 and ia == ib:
+                                                continue
+                                            A.append(ia); B.append(ib); C.append(ic); T.append(T2)
+                                            PH.append(1 - 2 * (((j[ia] + j[ib]) // 2 + J2 + T2) % 2))
+                            if not A:
+                                continue
+                            ch = len(self.channels)
+                            nd = len(A)
+                            info = dict(J2=J2, P2=P2, J1=J1, P1=P1, T3=T3, a=np.array(A), b=np.array(B), c=np.array(C),
+                                        T=np.array(T), ph=np.array(PH), ndim=nd, offset=off)
+                            self.channels.append(info)
+                            self.chan_index[(J2, P2, J1, P1, T3)] = ch
+                            st = np.arange(nd)
+                            # lookup keys for both orderings (a,b) and (b,a)
+                            for (x, y, phase) in ((info["a"], info["b"], np.ones(nd, dtype=np.int64)), (info["b"], info["a"], info["ph"])):
+                                k = ((((ch * N + x) * N + y) * N + info["c"]) * 2 + info["T"])
+                                keys.append(k); idxs.append(st); phs.append(phase)
+                            off += nd * (nd + 1) // 2
+        self.size = off
+        keys = np.concatenate(keys)
+        idxs = np.concatenate(idxs)
+        phs = np.concatenate(phs)
+        order = np.argsort(keys, kind="stable")
+        keys, idxs, phs = keys[order], idxs[order], phs[order]
+        # (a,a) appears twice with the same key: keep unique
+        uniq = np.concatenate([[True], keys[1:] != keys[:-1]])
+        self._keys, self._idx, self._ph = keys[uniq], idxs[uniq], phs[uniq]
+        nchan = len(self.channels)
+        # dense channel lookup [J2, P2, J1idx, P1, T3idx]
+        self._chan_tab = -np.ones((J2max + 1, 2, lmax + 1, 2, 2), dtype=np.int64)
+        for (J2, P2, J1, P1, T3), ch in self.chan_index.items():
+            self._chan_tab[J2, P2, (J1 - 1) // 2, P1, (T3 - 1) // 2] = ch
+        self._J2max = J2max
+        self._offsets = np.array([c["offset"] for c in self.channels] + [off], dtype=np.int64)
+        log(f"NO2B storage: {nchan} channels, {self.size} elements ({self.size * np.dtype(self.dtype).itemsize / 1e9:.3f} GB)")
+
+    def _state_lookup(self, ch, a, b, c, T):
+        """Vectorized (state index, phase, found) for states (a,b,c,T) in channels ch."""
+        N = self.norb
+        k = ((((ch * N + a) * N + b) * N + c) * 2 + T)
+        pos = np.searchsorted(self._keys, k)
+        pos = np.minimum(pos, len(self._keys) - 1)
+        found = (self._keys[pos] == k) & (ch >= 0)
+        return np.where(found, self._idx[pos], 0), np.where(found, self._ph[pos], 0), found
+
+    def _channel_of(self, J2, a, b, c, T3):
+        l, j = self.orbs[:, 1], self.orbs[:, 2]
+        J2c = np.minimum(J2, self._J2max)
+        ch = self._chan_tab[J2c, (l[a] + l[b]) % 2, (j[c] - 1) // 2, l[c] % 2, (T3 - 1) // 2]
+        return np.where(J2 <= self._J2max, ch, -1)
+
+    # ------------------------------------------------------------------ reading
+    def _read(self, filename, Emax, E2max, E3max, Lmax):
+        if not os.path.exists(filename):
+            raise IOError(f"No such file: {filename}")
+        file_orbs = iso_orbits(Emax, Lmax)
+        n_to_read = count_me(file_orbs, Emax, E2max, E3max, self.emax)
+        mode = "bin" if "stream.bin" in filename else ("gz" if filename.endswith(".gz") else "me3j")
+        log(f"ThreeBodyNO2B::read {filename} (mode {mode}, {8 * np.dtype(self.dtype).itemsize}-bit), reading {n_to_read} elements")
+        reader = _ValueReader(filename, mode, self.dtype, n_to_read)
+        self.data = np.zeros(self.size, dtype=self.dtype)
+        # map file orbits to storage orbits
+        fo = file_orbs
+        remap = np.array([self.nlj2idx.get((int(o[0]), int(o[1]), int(o[2])), -1) for o in fo], dtype=np.int64)
+        e = fo[:, 3]
+        counter = 0
+        nstored = 0
+        for (i1, i2, I3, I4, I5, I6, J, iso) in _file_iterator(fo, Emax, E2max, E3max, self.emax):
+            nrec = len(J)
+            v = reader.take(nrec)
+            counter += nrec
+            em, e2, e3 = self.emax, self.e2max, self.e3max
+            ok = ((e[i1] <= em) & (e[i2] <= em) & (e[I3] <= em) & (e[I4] <= em) & (e[I5] <= em) & (e[I6] <= em)
+                  & (e[i1] + e[i2] <= e2) & (e[i1] + e[I3] <= e2) & (e[i2] + e[I3] <= e2)
+                  & (e[I4] + e[I5] <= e2) & (e[I4] + e[I6] <= e2) & (e[I5] + e[I6] <= e2)
+                  & (e[i1] + e[i2] + e[I3] <= e3) & (e[I4] + e[I5] + e[I6] <= e3) & (np.abs(v) > 1e-8))
+            if not ok.any():
+                continue
+            a = np.full(ok.sum(), remap[i1]); b = np.full(ok.sum(), remap[i2])
+            c, d, ee, f = remap[I3[ok]], remap[I4[ok]], remap[I5[ok]], remap[I6[ok]]
+            Jk, isok, vk = J[ok], iso[ok], v[ok]
+            T12 = np.array([x[0] for x in ISO_COMBOS])[isok]
+            T45 = np.array([x[1] for x in ISO_COMBOS])[isok]
+            T3 = np.array([x[2] for x in ISO_COMBOS])[isok]
+            ch = self._channel_of(Jk, a, b, c, T3)
+            ib, pb, fb = self._state_lookup(ch, a, b, c, T12)
+            ik, pk, fk = self._state_lookup(ch, d, ee, f, T45)
+            good = fb & fk
+            if not good.all():
+                bad = ~good & (np.abs(vk) > 1e-6)
+                if bad.any():
+                    log(f"Warning: {bad.sum()} NO2B elements could not be stored (should be zero)")
+            ch, ib, ik, pb, pk, vk = ch[good], ib[good], ik[good], pb[good], pk[good], vk[good]
+            hi = np.maximum(ib, ik) + 1
+            lo = np.minimum(ib, ik) + 1
+            idx = self._offsets[ch] + hi * (hi - 1) // 2 + lo - 1
+            self.data[idx] = (vk * pb * pk).astype(self.dtype)
+            nstored += len(idx)
+        log(f"Done reading NO2B: {counter} elements read, {nstored} stored")
+
+    # ------------------------------------------------------------------ dense channel matrices
+    def channel_matrix(self, ich):
+        info = self.channels[ich]
+        nd = info["ndim"]
+        packed = self.data[info["offset"]:info["offset"] + nd * (nd + 1) // 2].astype(np.float64)
+        M = np.zeros((nd, nd))
+        il = np.tril_indices(nd)
+        M[il] = packed
+        M = M + M.T - np.diag(np.diag(M))
+        return M
+
+    def _expanded(self, ich):
+        """Ordered-pair expansion of a channel: states (a,b,c,T) for both orderings with phases."""
+        info = self.channels[ich]
+        a, b, c, T, ph = info["a"], info["b"], info["c"], info["T"], info["ph"]
+        nd = info["ndim"]
+        off = a != b
+        st = np.concatenate([np.arange(nd), np.arange(nd)[off]])
+        A = np.concatenate([a, b[off]])
+        B = np.concatenate([b, a[off]])
+        C = np.concatenate([c, c[off]])
+        TT = np.concatenate([T, T[off]])
+        PH = np.concatenate([np.ones(nd), ph[off]])
+        return st, A, B, C, TT, PH
+
+    def _pn(self, iso, tz2):
+        """pn orbit index in the model space of isospin orbit iso with tz2."""
+        o = self.orbs[iso]
+        return self.ms.get_orbit_index(int(o[0]), int(o[1]), int(o[2]), int(tz2))
+
+    def _pn_table(self):
+        if not hasattr(self, "_pntab"):
+            tab = np.zeros((self.norb, 2), dtype=np.int64)
+            for i in range(self.norb):
+                tab[i, 0] = self._pn(i, -1)
+                tab[i, 1] = self._pn(i, +1)
+            self._pntab = tab
+        return self._pntab
+
+    # ------------------------------------------------------------------ HF monopole
+    def build_monopole(self):
+        """COO list of Vmon3(a c i; b d j)/(2j_i+1) with a~b, c~d, i~j (same l,j,tz), as in HartreeFock::BuildMonopoleV3."""
+        pn = self._pn_table()
+        l, j = self.orbs[:, 1], self.orbs[:, 2]
+        rows = {k: [] for k in ("a", "b", "c", "d", "i", "j", "v")}
+        for ich, info in enumerate(self.channels):
+            M = self.channel_matrix(ich)
+            st, A, B, C, T, PH = self._expanded(ich)
+            # need A~A', B~B' (same l,j); C~C' automatically
+            kA = l[A] * 100 + j[A]
+            kB = l[B] * 100 + j[B]
+            same = (kA[:, None] == kA[None, :]) & (kB[:, None] == kB[None, :])
+            r, cidx = np.nonzero(same)
+            if len(r) == 0:
+                continue
+            val = M[st[r], st[cidx]] * PH[r] * PH[cidx]
+            T12, T45 = T[r], T[cidx]
+            T3 = info["T3"]
+            for ta in (-1, 1):
+                for tb in (-1, 1):
+                    for tc in (-1, 1):
+                        coef = np.array([iso_coeff(ta, tb, tc, int(x), T3) * iso_coeff(ta, tb, tc, int(y), T3)
+                                         for x, y in ((0, 0), (0, 1), (1, 0), (1, 1))]).reshape(2, 2)
+                        cf = coef[T12, T45]
+                        nz = cf != 0
+                        if not nz.any():
+                            continue
+                        ti = lambda t: (t + 1) // 2
+                        a_pn = pn[A[r[nz]], ti(ta)]; b_pn = pn[A[cidx[nz]], ti(ta)]
+                        c_pn = pn[B[r[nz]], ti(tb)]; d_pn = pn[B[cidx[nz]], ti(tb)]
+                        i_pn = pn[C[r[nz]], ti(tc)]; j_pn = pn[C[cidx[nz]], ti(tc)]
+                        rows["a"].append(a_pn); rows["b"].append(b_pn); rows["c"].append(c_pn)
+                        rows["d"].append(d_pn); rows["i"].append(i_pn); rows["j"].append(j_pn)
+                        rows["v"].append(val[nz] * cf[nz] / (self.ms.j2[i_pn] + 1.0))
+        cat = lambda k, dt: np.concatenate(rows[k]).astype(dt) if rows[k] else np.zeros(0, dtype=dt)
+        self._vmon3 = {k: cat(k, np.int64) for k in "abcdij"}
+        self._vmon3["v"] = cat("v", np.float64)
+        log(f"Three-body monopole: {len(self._vmon3['v'])} terms")
+
+    def monopole_contract(self, rho):
+        """V3_ij = sum_abcd rho_ab rho_cd Vmon3(a c i; b d j)."""
+        if self._vmon3 is None:
+            self.build_monopole()
+        m = self._vmon3
+        w = rho[m["a"], m["b"]] * rho[m["c"], m["d"]] * m["v"]
+        N = self.ms.norbits
+        V = np.bincount(m["i"] * N + m["j"], weights=w, minlength=N * N).reshape(N, N)
+        return V
+
+    # ------------------------------------------------------------------ NO2B two-body part
+    def _compute_no2b(self, rho):
+        """Fill the cache with V3NO for every two-body channel (pn basis, normalized)."""
+        ms = self.ms
+        pn = self._pn_table()
+        l, j = self.orbs[:, 1], self.orbs[:, 2]
+        # W^{tc}_{J2}[(A,B,T12),(A',B',T45)] = sum_{C,C'} rho^{tc}_{CC'} M[(A,B,C,T12),(A',B',C',T45)]
+        acc = {}
+        for ich, info in enumerate(self.channels):
+            M = self.channel_matrix(ich)
+            st, A, B, C, T, PH = self._expanded(ich)
+            Mx = M[np.ix_(st, st)] * PH[:, None] * PH[None, :]
+            J2, T3 = info["J2"], info["T3"]
+            # pair keys
+            pair_key = (A * self.norb + B) * 2 + T
+            upairs, pinv = np.unique(pair_key, return_inverse=True)
+            npair = len(upairs)
+            uc = np.unique(C)
+            for tc in (-1, 1):
+                W = np.zeros((npair, npair))
+                cpn = pn[C, (tc + 1) // 2]
+                for c1 in uc:
+                    r = np.nonzero(C == c1)[0]
+                    for c2 in uc:
+                        rh = rho[pn[c1, (tc + 1) // 2], pn[c2, (tc + 1) // 2]]
+                        if abs(rh) < 1e-8:
+                            continue
+                        cc = np.nonzero(C == c2)[0]
+                        np.add.at(W, (pinv[r][:, None], pinv[cc][None, :]), rh * Mx[np.ix_(r, cc)])
+                key = (J2, info["P2"], T3, tc)
+                pa = upairs // 2 // self.norb
+                pb = (upairs // 2) % self.norb
+                pt = upairs % 2
+                acc.setdefault(key, []).append((pa, pb, pt, W))
+        # convert to pn two-body channels
+        self._no2b_cache = {}
+        for ch in ms.sorted_channels:
+            tbc = ms.channels[ch]
+            J, P, Tz = tbc.J, tbc.parity, tbc.Tz
+            n = tbc.nkets
+            V = np.zeros((n, n))
+            p, q = tbc.p, tbc.q
+            ip = np.array([self.nlj2idx.get((int(ms.n[x]), int(ms.l[x]), int(ms.j2[x])), -1) for x in p])
+            iq = np.array([self.nlj2idx.get((int(ms.n[x]), int(ms.l[x]), int(ms.j2[x])), -1) for x in q])
+            tp, tq = ms.tz2[p], ms.tz2[q]
+            for T3 in (1, 3):
+                for tc in (-1, 1):
+                    for (pa, pb, pt, W) in acc.get((J, P, T3, tc), []):
+                        lookup = {}
+                        for idx, (x, y, t) in enumerate(zip(pa, pb, pt)):
+                            lookup[(int(x), int(y), int(t))] = idx
+                        for T12 in (0, 1):
+                            cb = np.array([iso_coeff(int(a1), int(a2), tc, T12, T3) for a1, a2 in zip(tp, tq)])
+                            rb = np.array([lookup.get((int(x), int(y), T12), -1) for x, y in zip(ip, iq)])
+                            for T45 in (0, 1):
+                                ck = np.array([iso_coeff(int(a1), int(a2), tc, T45, T3) for a1, a2 in zip(tp, tq)])
+                                rk = np.array([lookup.get((int(x), int(y), T45), -1) for x, y in zip(ip, iq)])
+                                okb = (rb >= 0) & (cb != 0)
+                                okk = (rk >= 0) & (ck != 0)
+                                if not okb.any() or not okk.any():
+                                    continue
+                                bi = np.nonzero(okb)[0]
+                                ki = np.nonzero(okk)[0]
+                                V[np.ix_(bi, ki)] += (cb[bi][:, None] * ck[ki][None, :]) * W[np.ix_(rb[bi], rk[ki])]
+            V /= (2 * J + 1)
+            norm = np.where(p == q, math.sqrt(2.0), 1.0)
+            V /= norm[:, None] * norm[None, :]
+            self._no2b_cache[ch] = V
+
+    def no2b_channel(self, tbc, rho):
+        key = (rho.shape, float(np.sum(rho)), float(np.sum(rho * np.arange(rho.size).reshape(rho.shape))))
+        if key != self._rho_key:
+            self._compute_no2b(rho)
+            self._rho_key = key
+        return self._no2b_cache.get(tbc.index, np.zeros((tbc.nkets, tbc.nkets)))

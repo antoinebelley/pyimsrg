@@ -1,0 +1,193 @@
+"""IMSRG generators (port of Generator.cc).
+
+Supported: white, atan, imaginary-time, wegner, qtransfer-atan(_n) for core
+(single-reference) decoupling; shell-model, shell-model-atan,
+shell-model-imaginary-time, shell-model-wegner for valence-space decoupling.
+Denominators use Epstein-Nesbet (default), Moller-Plesset or MP_isospin
+partitioning.  Everything is vectorized per two-body channel.
+"""
+import math
+
+import numpy as np
+import torch
+
+from .. import config
+from ..kernels import diag_ket_entries
+from ..physconst import HBARC, M_NUCLEON
+
+
+def _white(H, D):
+    return H / D
+
+
+def _atan(H, D):
+    return 0.5 * torch.atan(2 * H / D)
+
+
+def _imaginary_time(H, D):
+    return H * torch.sign(D)
+
+
+def _wegner(H, D):
+    return H * D
+
+
+def _qtransfer_atan(n):
+    def f(H, D):
+        return torch.pow(torch.abs(D) * M_NUCLEON / HBARC / HBARC, 0.5 * n) * _atan(H, D)
+    return f
+
+
+SINGLE_REF = {"white": _white, "atan": _atan, "imaginary-time": _imaginary_time, "wegner": _wegner,
+              "qtransfer-atan": _qtransfer_atan(1)}
+SHELL_MODEL = {"shell-model": _white, "shell-model-atan": _atan, "shell-model-imaginary-time": _imaginary_time,
+               "shell-model-wegner": _wegner}
+
+
+def monopole_matrix(H):
+    """Vbar[p,q] = GetTBMEmonopole(p,q,p,q) = (1+d_pq) sum_J (2J+1) V^J_pqpq / ((2jp+1)(2jq+1))."""
+    ms = H.ms
+    flat, Js, ps, qs = diag_ket_entries(H.layout)
+    N = ms.norbits
+    vals = H.two.data[config.to_index(flat)] * config.to_device(2.0 * Js + 1)
+    W = torch.zeros(N * N, dtype=config.DTYPE, device=H.one.device)
+    W.index_add_(0, config.to_index(ps * N + qs), vals)
+    W = W.view(N, N)
+    W = W + W.T - torch.diag(torch.diagonal(W))
+    jf = config.to_device(ms.j2 + 1.0)
+    fac = 1.0 + torch.eye(N, dtype=config.DTYPE, device=W.device)
+    return W * fac / (jf[:, None] * jf[None, :])
+
+
+class Generator:
+    def __init__(self, gen_type="white"):
+        self.type = gen_type
+        self.denominator_cutoff = 1e-6
+        self.denominator_delta = 0.0
+        self.denominator_delta_index = -1
+        self.partitioning = "Epstein_Nesbet"
+        self.only_2b_eta = False
+
+    def set_type(self, t):
+        self.type = t
+
+    def set_denominator_partitioning(self, dp):
+        if dp in ("Moller_Plesset", "Moller-Plesset", "MollerPlesset", "MP"):
+            self.partitioning = "Moller_Plesset"
+        elif dp == "MP_isospin":
+            self.partitioning = "MP_isospin"
+        else:
+            self.partitioning = "Epstein_Nesbet"
+
+    def _etafunc(self):
+        t = self.type
+        if t in SINGLE_REF:
+            return SINGLE_REF[t], "single"
+        if t in SHELL_MODEL:
+            return SHELL_MODEL[t], "shell"
+        if t.startswith("qtransfer-atan_"):
+            return _qtransfer_atan(int(t.split("_")[1])), "single"
+        raise ValueError(f"Unknown generator type {t}")
+
+    # ------------------------------------------------------------------ denominators
+    def _prepare(self, H):
+        ms = H.ms
+        self.h1 = torch.diagonal(H.one).clone()
+        if self.partitioning == "MP_isospin":
+            partner = np.array([ms.get_orbit_index(int(ms.n[i]), int(ms.l[i]), int(ms.j2[i]), -int(ms.tz2[i])) for i in range(ms.norbits)])
+            self.h1_partner = self.h1[config.to_index(partner)]
+        self.Vmon = monopole_matrix(H) if self.partitioning == "Epstein_Nesbet" else None
+        self.n = config.to_device(ms.occ)
+
+    def _cut(self, D):
+        return torch.where(torch.abs(D) < self.denominator_cutoff, torch.full_like(D, self.denominator_cutoff), D)
+
+    def denom1b(self, i, a):
+        D = self.h1[i] - self.h1[a]
+        if self.partitioning == "Epstein_Nesbet":
+            D = D + (self.n[i] - self.n[a]) * self.Vmon[i, a]
+        elif self.partitioning == "MP_isospin":
+            D = (D + self.h1_partner[i] - self.h1_partner[a]) / 2
+        if self.denominator_delta_index != -1:
+            m = (self.denominator_delta_index == -12345) | (i == self.denominator_delta_index) | (a == self.denominator_delta_index)
+            D = D + torch.where(m, self.denominator_delta, 0.0)
+        return self._cut(D)
+
+    def denom2b(self, i, j, k, l):
+        """Broadcasted Get2bDenominator for bra (i,j) and ket (k,l)."""
+        h = self.h1
+        D = h[i] + h[j] - h[k] - h[l]
+        if self.partitioning == "MP_isospin":
+            hp = self.h1_partner
+            D = (D + hp[i] + hp[j] - hp[k] - hp[l]) / 2
+        if self.denominator_delta_index == -12345:
+            D = D + self.denominator_delta
+        if self.partitioning == "Epstein_Nesbet":
+            n, V = self.n, self.Vmon
+            D = (D + (1 - n[i] - n[j]) * V[i, j] - (1 - n[k] - n[l]) * V[k, l]
+                 + (n[i] - n[k]) * V[i, k] + (n[i] - n[l]) * V[i, l]
+                 + (n[j] - n[k]) * V[j, k] + (n[j] - n[l]) * V[j, l])
+        return self._cut(D)
+
+    # ------------------------------------------------------------------ update
+    def update(self, H, Eta):
+        """Eta = eta(H) (Generator::Update)."""
+        Eta.erase()
+        f, kind = self._etafunc()
+        self._prepare(H)
+        ms = H.ms
+        ti = config.to_index
+        if kind == "single":
+            core = ms.core
+            others = ms.valence + ms.qspace
+            pairs_i = [i for a in core for i in others]
+            pairs_a = [a for a in core for i in others]
+            self._set_1b(H, Eta, f, ti(np.array(pairs_i, dtype=np.int64)), ti(np.array(pairs_a, dtype=np.int64)))
+            for ib, (chb, chk) in enumerate(Eta.layout.blocks):
+                tbc = ms.channels[chb]
+                self._set_2b(H, Eta, f, ib, tbc, np.concatenate([tbc.kets_qq, tbc.kets_vv, tbc.kets_qv]), tbc.kets_cc)
+        else:
+            cv = ms.core + ms.valence
+            vq = ms.valence + ms.qspace
+            val = set(ms.valence)
+            pi, pa = [], []
+            for a in cv:
+                for i in vq:
+                    if i == a:
+                        continue
+                    if a in val and i in val and i > a:
+                        continue  # overwritten later in the C++ loop order
+                    pi.append(i)
+                    pa.append(a)
+            self._set_1b(H, Eta, f, ti(np.array(pi, dtype=np.int64)), ti(np.array(pa, dtype=np.int64)))
+            for ib, (chb, chk) in enumerate(Eta.layout.blocks):
+                tbc = ms.channels[chb]
+                self._set_2b(H, Eta, f, ib, tbc, np.concatenate([tbc.kets_vv, tbc.kets_qv, tbc.kets_qq]),
+                             np.concatenate([tbc.kets_cc, tbc.kets_vc]))
+                self._set_2b(H, Eta, f, ib, tbc, np.concatenate([tbc.kets_qv, tbc.kets_qq]), tbc.kets_vv)
+
+    def _set_1b(self, H, Eta, f, i, a):
+        if i.numel() == 0:
+            return
+        D = self.denom1b(i, a)
+        e1 = f(H.one[i, a], D)
+        e2 = f(H.one[a, i], -D)
+        Eta.one[i, a] = e1
+        Eta.one[a, i] = e2
+
+    def _set_2b(self, H, Eta, f, ib, tbc, bras, kets):
+        if len(bras) == 0 or len(kets) == 0:
+            return
+        ti = config.to_index
+        bra = ti(bras)
+        ket = ti(kets)
+        i = ti(tbc.p[bras])[:, None]
+        j = ti(tbc.q[bras])[:, None]
+        k = ti(tbc.p[kets])[None, :]
+        l = ti(tbc.q[kets])[None, :]
+        D = self.denom2b(i, j, k, l)
+        H2 = H.two.block(ib)
+        E2 = Eta.two.block(ib)
+        eta = f(H2[bra[:, None], ket[None, :]], D)
+        E2[bra[:, None], ket[None, :]] = eta
+        E2[ket[:, None], bra[None, :]] = -eta.T
