@@ -1,4 +1,5 @@
 """Parameters parsing (same rules as imsrg++ Parameters.hh), CLI entry point and unsupported options."""
+import os
 import subprocess
 import sys
 
@@ -14,7 +15,7 @@ def test_defaults_match_imsrgpp():
     assert p.s["method"] == "magnus" and p.s["basis"] == "HF" and p.s["core_generator"] == "atan"
     assert p.d["hw"] == 20.0 and p.d["smax"] == 200.0 and p.d["omega_norm_max"] == 0.25
     assert p.i["emax"] == 6 and p.i["e3max"] == 12 and p.i["A"] == -1
-    assert p.s["device"] == "auto"
+    assert p.s["device"] == os.environ.get("PYIMSRG_DEVICE", "auto")
 
 
 @pytest.mark.parametrize("hw,tag", [(20, "2e+01"), (16, "2e+01"), (24, "2e+01"), (10, "1e+01"), (5, "5")])
