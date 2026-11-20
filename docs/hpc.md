@@ -108,7 +108,21 @@ On a CPU pyimsrg is about 4x slower than imsrg++ at emax 8-10; the GPU is the in
 time is dominated by `comm222_phss` (86% at emax 10), and within it by the inverse Pandya
 transformation: a sequence of memory-bound gathers over every (matrix element, J') pair, which is
 what GPUs do well.  A Magnus step costs a few commutators (the generator update is negligible); a full
-flow takes a few hundred steps.  GPU timings have not been measured yet: please add them here.
+flow takes a few hundred steps.
+
+Measured on GPUs (`scripts/benchmark.py`, random scalar operators, O16; one commutator after the first;
+peak = `torch.cuda.max_memory_allocated` over the benchmark, which includes one Magnus step):
+
+| emax | H100 80 GB (Fir), torch 2.14 | A30 24 GB (subMIT), torch 2.11 | peak GPU memory | first commutator (H100, incl. setup) |
+|-----:|-----:|-----:|-----:|-----:|
+| 6  | 0.057 s | 0.093 s | 0.35 GB | 0.4 s |
+| 8  | 0.083 s | 0.150 s | 1.1 GB  | 1.4 s |
+| 10 | 0.165 s | 0.351 s | 4.0 GB  | 6.7 s |
+| 12 | 0.48 s  | 1.21 s  | 14.5 GB | 24 s  |
+| 14 | 1.56 s  | (does not fit) | 47 GB | 80 s |
+
+So one H100 is about 18x faster per commutator than imsrg++ on 8 laptop cores at emax 10, and emax 14
+fits on one 80 GB card.  CPU and GPU results agree to ~5e-16 (relative).
 
 Possible further speed-ups, not done: fusing the gathers of the Pandya transformations with
 `torch.compile` (or a custom kernel), and computing the inverse transformation once per orbit
