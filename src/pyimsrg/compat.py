@@ -15,6 +15,7 @@ round like imsrg++ (see io/no2b.py).  Features pyimsrg does not have (IMSRG(3), 
 commutators, hunter-gatherer, perturbative triples, the parity-violating solvers) raise
 NotImplementedError instead of silently doing something else.
 """
+import weakref
 from types import SimpleNamespace
 
 from . import config
@@ -491,10 +492,15 @@ class HFMBPT(HartreeFock):
 
 # ---------------------------------------------------------------------------------- IMSRG solver
 class IMSRGSolver:
-    """Magnus IMSRG(2) solver (methods magnus and magnus_euler)."""
+    """Magnus IMSRG(2) solver (methods magnus and magnus_euler).
+
+    As the C++ destructor, the Omega files written to the scratch directory are deleted when the solver
+    is garbage collected (or at exit).
+    """
 
     def __init__(self, H):
         self.solver = _IMSRGSolver(H.op)
+        self._cleanup = weakref.finalize(self, self.solver.cleanup_scratch)
 
     def SetHin(self, H):
         s = self.solver
@@ -563,7 +569,7 @@ class IMSRGSolver:
         return Operator.wrap(self.solver.transform(op.op))
 
     def CleanupScratch(self):
-        self.solver.cleanup_scratch()
+        self._cleanup()
 
     def CalculatePerturbativeTriples(self):
         _not_available("CalculatePerturbativeTriples")

@@ -121,6 +121,29 @@ def test_compat_copies(me2j_emax2):
     assert solver.GetH_s().ZeroBody == pytest.approx(HNO.ZeroBody, abs=1e-12)
 
 
+def test_compat_solver_removes_omega_files(me2j_emax2, tmp_path):
+    """Like the IMSRGSolver destructor of imsrg++, the Omega files in the scratch directory go with the solver."""
+    import gc
+    ms = compat.ModelSpace(2, "O16", "O16")
+    H = compat.Operator(ms)
+    rw = compat.ReadWrite()
+    rw.ReadBareTBME_Darmstadt(me2j_emax2, H, 2, 4, 2)
+    H += compat.Trel_Op(ms)
+    hf = compat.HartreeFock(H)
+    hf.Solve()
+    rw.SetScratchDir(str(tmp_path))
+    solver = compat.IMSRGSolver(hf.GetNormalOrderedH(2))
+    solver.SetReadWrite(rw)
+    solver.SetOmegaNormMax(0.05)
+    solver.SetSmax(5)
+    solver.SetGenerator("atan")
+    solver.Solve()
+    assert list(tmp_path.glob("OMEGA_*"))
+    del solver
+    gc.collect()
+    assert not list(tmp_path.glob("OMEGA_*"))
+
+
 # ------------------------------------------------------------------------------ vs pyIMSRG
 def toolkit_flow(lib, me2j, ref, valence, A, outdir, mode=None, terms3=(), operators=("Rp2", "E2")):
     """The calls of imsrg_toolkit (read_interaction_combine_delta, run_combine_delta, evolve_operators)."""
