@@ -63,7 +63,7 @@ HF monopole; `tbme_flat_index`; `block_id_table`; `diag_ket_entries`).
 |---------|---------|-------|
 | `HartreeFock.cc`: `Solve`, `Diagonalize`, `UpdateF`, `UpdateDensityMatrix`, `UpdateDensityMatrix_DIIS`, `FillLowestOrbits`, `ReorderCoefficients`, `CalcEHF`, `CheckConvergence`, `UpdateReference`, `PrintSPE` | `hartreefock.py`: `HartreeFock.solve`, `diagonalize`, `update_F`, `update_density_matrix`, `update_density_matrix_DIIS`, `fill_lowest_orbits`, `reorder_coefficients`, `calc_EHF`, `check_convergence`, `update_reference`, `print_spe` | verified (EHF, SPEs, normal-ordered H), with and without 3N |
 | `HartreeFock::BuildMonopoleV` | `HartreeFock.build_monopole_v` (via `kernels.Contraction12`) | |
-| `HartreeFock::BuildMonopoleV3`, `SetUpMonopoleV3Keys` | `io/no2b.py`: `ThreeBodyNO2B.build_monopole`, `monopole_contract` | |
+| `HartreeFock::BuildMonopoleV3`, `SetUpMonopoleV3Keys` | `io/no2b.py`: `ThreeBodyNO2B.build_monopole`, `monopole_contract` | dense `(rho_ab rho_cd) x (i j)` matrix over the pn one-body channels instead of the key list (1 GB at emax 10); one matrix-vector product per HF iteration |
 | `HartreeFock::GetNormalOrderedH` (incl. the NO2B 3N part `V3NO`) | `HartreeFock.get_normal_ordered_H`, `ThreeBodyNO2B.no2b_channel` | NN+3N golden values (EHF, e3hf) reproduced |
 | `HartreeFock::TransformToHFBasis` | `HartreeFock.transform_to_hf_basis` | |
 | `basis=oscillator` path in `imsrg++.cc` | `HartreeFock.get_normal_ordered_H_oscillator` | |

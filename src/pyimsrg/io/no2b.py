@@ -229,7 +229,7 @@ class ThreeBodyNO2B:
         """Forget everything computed from the matrix elements."""
         self._rho_key = None
         self._no2b_cache = {}
-        self._vmon3 = None
+        self._mono = None
 
     # ------------------------------------------------------------------ arithmetic
     def copy(self):
@@ -441,14 +441,20 @@ class ThreeBodyNO2B:
 
     # ------------------------------------------------------------------ dense channel matrices
     def channel_matrix(self, ich):
+        """Dense symmetric matrix of a channel (stored as its packed lower triangle, row by row)."""
         info = self.channels[ich]
         nd = info["ndim"]
-        packed = self.data[info["offset"]:info["offset"] + nd * (nd + 1) // 2].astype(np.float64)
+        packed = self.data[info["offset"]:info["offset"] + nd * (nd + 1) // 2]
         M = np.zeros((nd, nd))
-        il = np.tril_indices(nd)
-        M[il] = packed
-        M = M + M.T - np.diag(np.diag(M))
+        M[np.tri(nd, dtype=bool)] = packed      # row-major order of the lower triangle = storage order
+        M += M.T
+        M[np.diag_indices(nd)] *= 0.5
         return M
+
+    def _elements(self, ich, s, sp):
+        """Matrix elements M[s, s'] of a channel for (broadcastable) state index arrays, from the packed storage."""
+        hi, lo = np.maximum(s, sp), np.minimum(s, sp)
+        return self.data[self.channels[ich]["offset"] + hi * (hi + 1) // 2 + lo].astype(np.float64)
 
     def _expanded(self, ich):
         """Ordered-pair expansion of a channel: states (a,b,c,T) for both orderings with phases."""
@@ -478,124 +484,176 @@ class ThreeBodyNO2B:
             self._pntab = tab
         return self._pntab
 
+    def _iso_cg_table(self):
+        """cg[ta, tb, tc, T12, T3] = iso_coeff for tz2 = -1, +1 (index 0, 1) and 2T3 = 1, 3 (index 0, 1)."""
+        cg = np.zeros((2, 2, 2, 2, 2))
+        for ta, tb, tc, T12, T3 in np.ndindex(2, 2, 2, 2, 2):
+            cg[ta, tb, tc, T12, T3] = iso_coeff(2 * ta - 1, 2 * tb - 1, 2 * tc - 1, T12, 2 * T3 + 1)
+        return cg
+
+    def _density_layout(self):
+        """The pn one-body channels kappa = (l, 2j, 2tz) of the model space and where their density blocks go.
+
+        orbs[k]: model-space orbits of channel k (increasing n); ofs[k]: offset of the block rho_k (row major)
+        in the vector of all blocks (length L); kappa[o, t] and rad[o, t]: channel and position in it of iso
+        orbit o with tz2 = 2t - 1 (-1 if absent); lam[o]: index of the (l, 2j) of iso orbit o.
+        """
+        if not hasattr(self, "_dlay"):
+            ms = self.ms
+            orbs = [np.array(ms.one_body_channels[k], dtype=np.int64) for k in ms.obc_keys]
+            sizes = np.array([len(o) ** 2 for o in orbs], dtype=np.int64)
+            ofs = np.concatenate([[0], np.cumsum(sizes)[:-1]])
+            pn = self._pn_table()
+            kappa = -np.ones((self.norb, 2), dtype=np.int64)
+            rad = -np.ones((self.norb, 2), dtype=np.int64)
+            where = {int(o): (k, r) for k, ob in enumerate(orbs) for r, o in enumerate(ob)}
+            for o in range(self.norb):
+                for t in (0, 1):
+                    if int(pn[o, t]) in where:
+                        kappa[o, t], rad[o, t] = where[int(pn[o, t])]
+            lj = self.orbs[:, 1] * 1000 + self.orbs[:, 2]
+            lam = np.unique(lj, return_inverse=True)[1]
+            self._dlay = dict(orbs=orbs, n=np.array([len(o) for o in orbs]), ofs=ofs, L=int(sizes.sum()),
+                              kappa=kappa, rad=rad, lam=lam, nlam=int(lam.max()) + 1)
+        return self._dlay
+
+    def _density_vector(self, rho):
+        lay = self._density_layout()
+        return np.concatenate([rho[np.ix_(o, o)].ravel() for o in lay["orbs"]])
+
     # ------------------------------------------------------------------ HF monopole
     def build_monopole(self):
-        """COO list of Vmon3(a c i; b d j)/(2j_i+1) with a~b, c~d, i~j (same l,j,tz), as in HartreeFock::BuildMonopoleV3."""
-        pn = self._pn_table()
-        l, j = self.orbs[:, 1], self.orbs[:, 2]
-        rows = {k: [] for k in ("a", "b", "c", "d", "i", "j", "v")}
+        """Vmon3(a c i; b d j)/(2j_i+1) of HartreeFock::BuildMonopoleV3, as a dense L^2 x L matrix.
+
+        a~b, c~d and i~j are in the same pn one-body channels.  Row (a b, c d) and column (i j) index the
+        entries of the density blocks, so that V3 = (rho (x) rho) @ mono (see monopole_contract).  Only the
+        elements between states whose pair orbits have the same (l, j) contribute; they are read from the
+        packed storage, one channel at a time.
+        """
+        lay = self._density_layout()
+        L, ofs, nk, kappa, rad, lam = lay["L"], lay["ofs"], lay["n"], lay["kappa"], lay["rad"], lay["lam"]
+        cg = self._iso_cg_table()
+        mono = np.zeros((L * L, L))
+        flat_mono = mono.reshape(-1)
         for ich, info in enumerate(self.channels):
-            M = self.channel_matrix(ich)
-            st, A, B, C, T, PH = self._expanded(ich)
-            # need A~A', B~B' (same l,j); C~C' automatically
-            kA = l[A] * 100 + j[A]
-            kB = l[B] * 100 + j[B]
-            same = (kA[:, None] == kA[None, :]) & (kB[:, None] == kB[None, :])
-            r, cidx = np.nonzero(same)
-            if len(r) == 0:
-                continue
-            val = M[st[r], st[cidx]] * PH[r] * PH[cidx]
-            T12, T45 = T[r], T[cidx]
-            T3 = info["T3"]
-            for ta in (-1, 1):
-                for tb in (-1, 1):
-                    for tc in (-1, 1):
-                        coef = np.array([iso_coeff(ta, tb, tc, int(x), T3) * iso_coeff(ta, tb, tc, int(y), T3)
-                                         for x, y in ((0, 0), (0, 1), (1, 0), (1, 1))]).reshape(2, 2)
-                        cf = coef[T12, T45]
-                        nz = cf != 0
-                        if not nz.any():
-                            continue
-                        ti = lambda t: (t + 1) // 2
-                        a_pn = pn[A[r[nz]], ti(ta)]; b_pn = pn[A[cidx[nz]], ti(ta)]
-                        c_pn = pn[B[r[nz]], ti(tb)]; d_pn = pn[B[cidx[nz]], ti(tb)]
-                        i_pn = pn[C[r[nz]], ti(tc)]; j_pn = pn[C[cidx[nz]], ti(tc)]
-                        rows["a"].append(a_pn); rows["b"].append(b_pn); rows["c"].append(c_pn)
-                        rows["d"].append(d_pn); rows["i"].append(i_pn); rows["j"].append(j_pn)
-                        rows["v"].append(val[nz] * cf[nz] / (self.ms.j2[i_pn] + 1.0))
-        cat = lambda k, dt: np.concatenate(rows[k]).astype(dt) if rows[k] else np.zeros(0, dtype=dt)
-        self._vmon3 = {k: cat(k, np.int64) for k in "abcdij"}
-        self._vmon3["v"] = cat("v", np.float64)
-        log(f"Three-body monopole: {len(self._vmon3['v'])} terms")
+            st, A, B, C, TT, PH = self._expanded(ich)
+            T3 = (info["T3"] - 1) // 2
+            j2i = info["J1"] + 1.0
+            # all pairs (r, r') of expanded states in the same class (l, j of A; l, j of B)
+            cls = lam[A] * lay["nlam"] + lam[B]
+            order = np.argsort(cls, kind="stable")
+            cs = cls[order]
+            starts = np.flatnonzero(np.r_[True, cs[1:] != cs[:-1]])
+            sizes = np.diff(np.r_[starts, len(cs)])
+            msz = np.repeat(sizes, sizes)
+            r = np.repeat(np.arange(len(cs)), msz)
+            rp = np.repeat(np.repeat(starts, sizes) - (np.cumsum(msz) - msz), msz) + np.arange(len(r))
+            r, rp = order[r], order[rp]
+            v = self._elements(ich, st[r], st[rp]) * (PH[r] * PH[rp] / j2i)
+            T, Tp = TT[r], TT[rp]
+            # row and column parts for each isospin projection; -1 where an orbit is not in the model space
+            part = {}
+            for name, X in (("a", A), ("c", B), ("i", C)):
+                for t in (0, 1):
+                    k = kappa[X[r], t]
+                    ok = (k >= 0) & (rad[X[r], t] >= 0) & (rad[X[rp], t] >= 0)
+                    k = np.where(ok, k, 0)
+                    part[name, t] = (np.where(ok, ofs[k] + rad[X[r], t] * nk[k] + rad[X[rp], t], -1))
+            for ta, tb, tc in np.ndindex(2, 2, 2):
+                wt = cg[ta, tb, tc, :, T3][:, None] * cg[ta, tb, tc, :, T3][None, :]
+                if not wt.any():
+                    continue
+                pa, pc, pi = part["a", ta], part["c", tb], part["i", tc]
+                wv = v * wt[T, Tp]
+                ok = (wv != 0) & (pa >= 0) & (pc >= 0) & (pi >= 0)
+                np.add.at(flat_mono, ((pa[ok] * L + pc[ok]) * L + pi[ok]), wv[ok])
+        self._mono = mono
+        log(f"Three-body monopole: {L} x {L} density entries, {mono.nbytes / 1e9:.2f} GB")
 
     def monopole_contract(self, rho):
         """V3_ij = sum_abcd rho_ab rho_cd Vmon3(a c i; b d j)."""
-        if self._vmon3 is None:
+        if self._mono is None:
             self.build_monopole()
-        m = self._vmon3
-        w = rho[m["a"], m["b"]] * rho[m["c"], m["d"]] * m["v"]
+        lay = self._density_layout()
+        rv = self._density_vector(rho)
+        v = np.outer(rv, rv).ravel() @ self._mono
         N = self.ms.norbits
-        V = np.bincount(m["i"] * N + m["j"], weights=w, minlength=N * N).reshape(N, N)
+        V = np.zeros((N, N))
+        for o, n, off in zip(lay["orbs"], lay["n"], lay["ofs"]):
+            V[np.ix_(o, o)] = v[off:off + n * n].reshape(n, n)
         return V
 
     # ------------------------------------------------------------------ NO2B two-body part
     def _compute_no2b(self, rho):
-        """Fill the cache with V3NO for every two-body channel (pn basis, normalized)."""
+        """Fill the cache with V3NO for every two-body channel (pn basis, normalized).
+
+        V3NO^J_(pq),(p'q') = sum_ab rho_ab V(p q a; p' q' b; J) / (2J+1), with |rho_ab| < 1e-8 skipped as in
+        HartreeFock::GetNormalOrderedH.  For each (J, parity), W^(T3,tc)[(A B T12), (A' B' T45)] =
+        sum_cc' rho^tc_cc' M[(A B c T12), (A' B' c' T45)] is accumulated over the NO2B channels, then
+        projected on the pn two-body channels with the isospin Clebsch-Gordan coefficients.
+        """
         ms = self.ms
+        N = self.norb
         pn = self._pn_table()
-        l, j = self.orbs[:, 1], self.orbs[:, 2]
-        # W^{tc}_{J2}[(A,B,T12),(A',B',T45)] = sum_{C,C'} rho^{tc}_{CC'} M[(A,B,C,T12),(A',B',C',T45)]
-        acc = {}
+        j = self.orbs[:, 2]
+        cg = self._iso_cg_table()
+        rho = np.where(np.abs(rho) < 1e-8, 0.0, rho)
+        iso = np.array([self.nlj2idx.get((int(ms.n[x]), int(ms.l[x]), int(ms.j2[x])), -1) for x in range(ms.norbits)])
+        groups = {}
         for ich, info in enumerate(self.channels):
-            M = self.channel_matrix(ich)
-            st, A, B, C, T, PH = self._expanded(ich)
-            Mx = M[np.ix_(st, st)] * PH[:, None] * PH[None, :]
-            J2, T3 = info["J2"], info["T3"]
-            # pair keys
-            pair_key = (A * self.norb + B) * 2 + T
-            upairs, pinv = np.unique(pair_key, return_inverse=True)
-            npair = len(upairs)
-            uc = np.unique(C)
-            for tc in (-1, 1):
-                W = np.zeros((npair, npair))
-                cpn = pn[C, (tc + 1) // 2]
-                for c1 in uc:
-                    r = np.nonzero(C == c1)[0]
-                    for c2 in uc:
-                        rh = rho[pn[c1, (tc + 1) // 2], pn[c2, (tc + 1) // 2]]
-                        if abs(rh) < 1e-8:
-                            continue
-                        cc = np.nonzero(C == c2)[0]
-                        np.add.at(W, (pinv[r][:, None], pinv[cc][None, :]), rh * Mx[np.ix_(r, cc)])
-                key = (J2, info["P2"], T3, tc)
-                pa = upairs // 2 // self.norb
-                pb = (upairs // 2) % self.norb
-                pt = upairs % 2
-                acc.setdefault(key, []).append((pa, pb, pt, W))
-        # convert to pn two-body channels
+            groups.setdefault((info["J2"], info["P2"]), []).append(ich)
         self._no2b_cache = {}
-        for ch in ms.sorted_channels:
-            tbc = ms.channels[ch]
-            J, P, Tz = tbc.J, tbc.parity, tbc.Tz
-            n = tbc.nkets
-            V = np.zeros((n, n))
-            p, q = tbc.p, tbc.q
-            ip = np.array([self.nlj2idx.get((int(ms.n[x]), int(ms.l[x]), int(ms.j2[x])), -1) for x in p])
-            iq = np.array([self.nlj2idx.get((int(ms.n[x]), int(ms.l[x]), int(ms.j2[x])), -1) for x in q])
-            tp, tq = ms.tz2[p], ms.tz2[q]
-            for T3 in (1, 3):
-                for tc in (-1, 1):
-                    for (pa, pb, pt, W) in acc.get((J, P, T3, tc), []):
-                        lookup = {}
-                        for idx, (x, y, t) in enumerate(zip(pa, pb, pt)):
-                            lookup[(int(x), int(y), int(t))] = idx
-                        for T12 in (0, 1):
-                            cb = np.array([iso_coeff(int(a1), int(a2), tc, T12, T3) for a1, a2 in zip(tp, tq)])
-                            rb = np.array([lookup.get((int(x), int(y), T12), -1) for x, y in zip(ip, iq)])
-                            for T45 in (0, 1):
-                                ck = np.array([iso_coeff(int(a1), int(a2), tc, T45, T3) for a1, a2 in zip(tp, tq)])
-                                rk = np.array([lookup.get((int(x), int(y), T45), -1) for x, y in zip(ip, iq)])
-                                okb = (rb >= 0) & (cb != 0)
-                                okk = (rk >= 0) & (ck != 0)
-                                if not okb.any() or not okk.any():
-                                    continue
-                                bi = np.nonzero(okb)[0]
-                                ki = np.nonzero(okk)[0]
-                                V[np.ix_(bi, ki)] += (cb[bi][:, None] * ck[ki][None, :]) * W[np.ix_(rb[bi], rk[ki])]
-            V /= (2 * J + 1)
-            norm = np.where(p == q, math.sqrt(2.0), 1.0)
-            V /= norm[:, None] * norm[None, :]
-            self._no2b_cache[ch] = V
+        for (J, P), chans in groups.items():
+            keys = np.unique(np.concatenate([(self.channels[i]["a"] * N + self.channels[i]["b"]) * 2
+                                             + self.channels[i]["T"] for i in chans]))
+            W = {}
+            for ich in chans:
+                info = self.channels[ich]
+                # states sorted by pair (A B T): W = sum over the c, c' of each block of (M * rho_cc')
+                upl, pl = np.unique((info["a"] * N + info["b"]) * 2 + info["T"], return_inverse=True)
+                perm = np.argsort(pl, kind="stable")
+                starts = np.flatnonzero(np.r_[True, np.diff(pl[perm]) != 0])
+                M = self.channel_matrix(ich)[np.ix_(perm, perm)]
+                c = info["c"][perm]
+                gl = np.searchsorted(keys, upl)
+                for t in (0, 1):
+                    rc = rho[np.ix_(pn[c, t], pn[c, t])]
+                    if not rc.any():
+                        continue
+                    Wl = np.add.reduceat(np.add.reduceat(M * rc, starts, axis=0), starts, axis=1)
+                    key = ((info["T3"] - 1) // 2, t)
+                    if key not in W:
+                        W[key] = np.zeros((len(keys), len(keys)))
+                    W[key][np.ix_(gl, gl)] += Wl
+            for ch in ms.sorted_channels:
+                tbc = ms.channels[ch]
+                if tbc.J != J or tbc.parity != P:
+                    continue
+                p, q = tbc.p, tbc.q
+                ip, iq = iso[p], iso[q]
+                lo, hi = np.minimum(ip, iq), np.maximum(ip, iq)
+                tp, tq = (ms.tz2[p] + 1) // 2, (ms.tz2[q] + 1) // 2
+                pos, fac = {}, {}
+                for T in (0, 1):
+                    k = (lo * N + hi) * 2 + T
+                    i = np.minimum(np.searchsorted(keys, k), len(keys) - 1)
+                    ok = (keys[i] == k) & (ip >= 0) & (iq >= 0)
+                    swap = np.where(ip > iq, 1 - 2 * (((j[lo] + j[hi]) // 2 + J + T) % 2), 1)
+                    pos[T], fac[T] = np.where(ok, i, 0), np.where(ok, swap, 0.0)
+                V = np.zeros((tbc.nkets, tbc.nkets))
+                for (T3, t), Wm in W.items():
+                    for T12 in (0, 1):
+                        cb = cg[tp, tq, t, T12, T3] * fac[T12]
+                        if not cb.any():
+                            continue
+                        for T45 in (0, 1):
+                            ck = cg[tp, tq, t, T45, T3] * fac[T45]
+                            if ck.any():
+                                V += np.outer(cb, ck) * Wm[np.ix_(pos[T12], pos[T45])]
+                V /= (2 * J + 1)
+                norm = np.where(p == q, math.sqrt(2.0), 1.0)
+                V /= norm[:, None] * norm[None, :]
+                self._no2b_cache[ch] = V
 
     def no2b_channel(self, tbc, rho):
         key = (rho.shape, float(np.sum(rho)), float(np.sum(rho * np.arange(rho.size).reshape(rho.shape))))
