@@ -67,7 +67,7 @@ HF monopole; `tbme_flat_index`; `block_id_table`; `diag_ket_entries`).
 | `HartreeFock::GetNormalOrderedH` (incl. the NO2B 3N part `V3NO`) | `HartreeFock.get_normal_ordered_H`, `ThreeBodyNO2B.no2b_channel` | NN+3N golden values (EHF, e3hf) reproduced |
 | `HartreeFock::TransformToHFBasis` | `HartreeFock.transform_to_hf_basis` | |
 | `basis=oscillator` path in `imsrg++.cc` | `HartreeFock.get_normal_ordered_H_oscillator` | |
-| `ThreeBodyME/ThreeBodyStorage_no2b.cc`: `ReadFile`, `CountME`, `GetME_iso_no2b`, `GetME_pn_no2b` | `io/no2b.py`: `ThreeBodyNO2B`, `count_me`, `_ValueReader`, `iso_coeff` | only the file prefix needed for emax/e3max is read; `no2b_precision` |
+| `ThreeBodyME/ThreeBodyStorage_no2b.cc`: `ReadFile`, `CountME`, `GetME_iso_no2b`, `GetME_pn_no2b` | `io/no2b.py`: `ThreeBodyNO2B`, `count_me`, `_ValueReader`, `iso_coeff` | only the file prefix needed for emax/e3max is read, block by block; combinations outside the model space are counted, not expanded; dense state lookup table instead of the hash keys; `no2b_precision` |
 | `ThreeBodyStorage_no2b::Multiply`, `Add`, `Subtract`, `Erase`; `ThreeBodyME::operator*=`, `operator+=` | `ThreeBodyNO2B.__imul__`, `__iadd__`, `__isub__`, `erase`, `weighted_sum` | verified; 16-bit storage promoted to 32 bits unless `round_half_arithmetic` |
 | other 3N storages (`ThreeBodyStorage_iso/pn/mono`, `Jacobi3BME.cc`), `GetTransformed3B` | not ported | |
 
