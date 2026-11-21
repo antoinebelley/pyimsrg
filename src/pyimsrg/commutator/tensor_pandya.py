@@ -29,7 +29,14 @@ from .tables import expand as _expand, gather as _g, get_tables, get_layout_tabl
 
 SQRT2 = math.sqrt(2.0)
 CHUNK = 1 << 20
-ECHUNK = 1 << 16  # elements per chunk when expanded over an intermediate J
+# Elements per chunk when expanded over an intermediate J.  On a CPU the size does not change the
+# speed, so chunks stay small (less memory); on a GPU small chunks are dominated by kernel launches
+# (2^16 -> 2^20 makes the E2 commutator 3x faster at emax 10 on an H100, for ~5 GB of temporaries).
+ECHUNK = {"cpu": 1 << 16, "cuda": 1 << 20}
+
+
+def _echunk():
+    return ECHUNK.get(config.device.type, ECHUNK["cpu"])
 
 
 def _sgn(n):
@@ -298,7 +305,7 @@ def pandya_tensor(Y, cs, tblocks, nine):
     kl = tab.ket_local.reshape(-1)
     bid = lt.bid.reshape(-1)
     ydata = Y.two.data
-    for s, e in _chunks(int(starts[-1]), ECHUNK):
+    for s, e in _chunks(int(starts[-1]), _echunk()):
         blk, row, col, _ = _locate(starts_t, s, e, ncols_t)
         nph = nph_t[blk]
         swap = row >= nph
@@ -383,7 +390,7 @@ def add_inverse_tensor_pandya(zflat, zoff, Z, nine):
     cl = tab.cc_local.reshape(-1)
     hat = _hats(ms.Jmax + 1)
     data = Z.two.data
-    for s, e in _chunks(lay.size, ECHUNK):
+    for s, e in _chunks(lay.size, _echunk()):
         blk, row, col, pos = _locate(starts_t, s, e, ncols_t)
         chb, chk = chb_t[blk], chk_t[blk]
         sel = torch.nonzero((chb != chk) | (row <= col)).squeeze(1)
