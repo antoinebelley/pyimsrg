@@ -49,15 +49,16 @@ def test_no2b_arithmetic_resets_contractions():
     V.data[:] = np.random.default_rng(2).normal(size=V.size)
     rho = np.diag(ms.occ)
     tbc = ms.channels[ms.sorted_channels[0]]
-    mono, no2b = V.monopole_contract(rho), V.no2b_channel(tbc, rho)
+    no2b_of = lambda: V.no2b_channel(tbc, rho).cpu().numpy()
+    mono, no2b = V.monopole_contract(rho), no2b_of()
     assert np.abs(mono).max() > 0 and np.abs(no2b).max() > 0
     V *= 2.0
     assert np.allclose(V.monopole_contract(rho), 2 * mono, rtol=1e-6)
-    assert np.allclose(V.no2b_channel(tbc, rho), 2 * no2b, rtol=1e-6)
+    assert np.allclose(no2b_of(), 2 * no2b, rtol=1e-6)
     V += V.copy()
-    assert np.allclose(V.no2b_channel(tbc, rho), 4 * no2b, rtol=1e-6)
+    assert np.allclose(no2b_of(), 4 * no2b, rtol=1e-6)
     V.erase()
-    assert not V.monopole_contract(rho).any() and not V.no2b_channel(tbc, rho).any()
+    assert not V.monopole_contract(rho).any() and not no2b_of().any()
 
 
 # ------------------------------------------------------------------------------ compat semantics

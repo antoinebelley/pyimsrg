@@ -209,6 +209,8 @@ class HartreeFock:
                 converged = True
                 break
         self.calc_EHF()
+        if self.threebody is not None:
+            self.threebody.free_device_memory()   # the 3N monopole is only needed by the iterations
         if converged:
             log(f"HF converged after {self.iterations} iterations. ")
         else:
@@ -266,6 +268,8 @@ class HartreeFock:
                 V3 = config.to_device(self.threebody.no2b_channel(tbc, self.rho))
                 V = V + V3
             HNO.two.block(ib).copy_(D.T @ V @ D)
+        if self.threebody is not None:
+            self.threebody.free_device_memory()   # frees the NO2B matrices for the IMSRG flow
         return HNO
 
     def get_normal_ordered_H_oscillator(self):

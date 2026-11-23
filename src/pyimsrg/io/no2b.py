@@ -27,6 +27,7 @@ from functools import lru_cache
 import numpy as np
 import torch
 
+from .. import config
 from ..angmom.wigner import cg
 from ..config import log
 
@@ -556,62 +557,89 @@ class ThreeBodyNO2B:
         lay = self._density_layout()
         return np.concatenate([rho[np.ix_(o, o)].ravel() for o in lay["orbs"]])
 
+    def _packed_on_device(self, ich):
+        """The packed lower triangle of a channel as a float64 tensor on the compute device."""
+        info = self.channels[ich]
+        nd = info["ndim"]
+        packed = torch.from_numpy(self.data[info["offset"]:info["offset"] + nd * (nd + 1) // 2])
+        return packed.to(config.device).to(config.DTYPE)
+
+    def _matrix_on_device(self, ich):
+        """Dense symmetric matrix of a channel on the compute device (as channel_matrix)."""
+        nd = self.channels[ich]["ndim"]
+        M = torch.zeros((nd, nd), dtype=config.DTYPE, device=config.device)
+        M.masked_scatter_(torch.ones((nd, nd), dtype=torch.bool, device=config.device).tril(), self._packed_on_device(ich))
+        M = M + M.T
+        M.diagonal().mul_(0.5)
+        return M
+
+    def free_device_memory(self):
+        """Drop the device copies made for Hartree-Fock (monopole, NO2B matrices); recomputed when needed."""
+        self._invalidate()
+
     # ------------------------------------------------------------------ HF monopole
     def build_monopole(self):
-        """Vmon3(a c i; b d j)/(2j_i+1) of HartreeFock::BuildMonopoleV3, as a dense L^2 x L matrix.
+        """Vmon3(a c i; b d j)/(2j_i+1) of HartreeFock::BuildMonopoleV3, as a dense L^2 x L matrix on the device.
 
         a~b, c~d and i~j are in the same pn one-body channels.  Row (a b, c d) and column (i j) index the
         entries of the density blocks, so that V3 = (rho (x) rho) @ mono (see monopole_contract).  Only the
-        elements between states whose pair orbits have the same (l, j) contribute; they are read from the
+        elements between states whose pair orbits have the same (l, j) contribute; they are taken from the
         packed storage, one channel at a time.
         """
         lay = self._density_layout()
-        L, ofs, nk, kappa, rad, lam = lay["L"], lay["ofs"], lay["n"], lay["kappa"], lay["rad"], lay["lam"]
-        cg = self._iso_cg_table()
-        mono = np.zeros((L * L, L))
-        flat_mono = mono.reshape(-1)
+        L = lay["L"]
+        ti, dev = config.to_index, config.device
+        ofs, nk, kappa, rad = ti(lay["ofs"]), ti(lay["n"]), ti(lay["kappa"]), ti(lay["rad"])
+        cg = config.to_device(self._iso_cg_table())
+        mono = torch.zeros(L * L * L, dtype=config.DTYPE, device=dev)
         for ich, info in enumerate(self.channels):
             st, A, B, C, TT, PH = self._expanded(ich)
             T3 = (info["T3"] - 1) // 2
             j2i = info["J1"] + 1.0
             # all pairs (r, r') of expanded states in the same class (l, j of A; l, j of B)
-            cls = lam[A] * lay["nlam"] + lam[B]
+            cls = lay["lam"][A] * lay["nlam"] + lay["lam"][B]
             order = np.argsort(cls, kind="stable")
             cs = cls[order]
             starts = np.flatnonzero(np.r_[True, cs[1:] != cs[:-1]])
-            sizes = np.diff(np.r_[starts, len(cs)])
-            msz = np.repeat(sizes, sizes)
-            r = np.repeat(np.arange(len(cs)), msz)
-            rp = np.repeat(np.repeat(starts, sizes) - (np.cumsum(msz) - msz), msz) + np.arange(len(r))
-            r, rp = order[r], order[rp]
-            v = self._elements(ich, st[r], st[rp]) * (PH[r] * PH[rp] / j2i)
-            T, Tp = TT[r], TT[rp]
+            sizes = ti(np.diff(np.r_[starts, len(cs)]))
+            msz = torch.repeat_interleave(sizes, sizes)
+            r = torch.repeat_interleave(torch.arange(len(cs), device=dev), msz)
+            rp = (torch.repeat_interleave(torch.repeat_interleave(ti(starts), sizes) - (torch.cumsum(msz, 0) - msz), msz)
+                  + torch.arange(len(r), device=dev))
+            order_t = ti(order)
+            r, rp = order_t[r], order_t[rp]
+            st_t, ph_t = ti(st), config.to_device(PH)
+            hi, lo = torch.maximum(st_t[r], st_t[rp]), torch.minimum(st_t[r], st_t[rp])
+            v = self._packed_on_device(ich)[hi * (hi + 1) // 2 + lo] * (ph_t[r] * ph_t[rp] / j2i)
+            TT_t = ti(TT)
+            T, Tp = TT_t[r], TT_t[rp]
             # row and column parts for each isospin projection; -1 where an orbit is not in the model space
             part = {}
             for name, X in (("a", A), ("c", B), ("i", C)):
+                X = ti(X)
                 for t in (0, 1):
                     k = kappa[X[r], t]
                     ok = (k >= 0) & (rad[X[r], t] >= 0) & (rad[X[rp], t] >= 0)
-                    k = np.where(ok, k, 0)
-                    part[name, t] = (np.where(ok, ofs[k] + rad[X[r], t] * nk[k] + rad[X[rp], t], -1))
+                    k = torch.where(ok, k, 0)
+                    part[name, t] = torch.where(ok, ofs[k] + rad[X[r], t] * nk[k] + rad[X[rp], t], -1)
             for ta, tb, tc in np.ndindex(2, 2, 2):
                 wt = cg[ta, tb, tc, :, T3][:, None] * cg[ta, tb, tc, :, T3][None, :]
-                if not wt.any():
+                if not bool(wt.any()):
                     continue
                 pa, pc, pi = part["a", ta], part["c", tb], part["i", tc]
                 wv = v * wt[T, Tp]
                 ok = (wv != 0) & (pa >= 0) & (pc >= 0) & (pi >= 0)
-                np.add.at(flat_mono, ((pa[ok] * L + pc[ok]) * L + pi[ok]), wv[ok])
-        self._mono = mono
-        log(f"Three-body monopole: {L} x {L} density entries, {mono.nbytes / 1e9:.2f} GB")
+                mono.index_add_(0, ((pa * L + pc) * L + pi)[ok], wv[ok])
+        self._mono = mono.view(L * L, L)
+        log(f"Three-body monopole: {L} x {L} density entries, {mono.numel() * 8 / 1e9:.2f} GB on {dev}")
 
     def monopole_contract(self, rho):
-        """V3_ij = sum_abcd rho_ab rho_cd Vmon3(a c i; b d j)."""
+        """V3_ij = sum_abcd rho_ab rho_cd Vmon3(a c i; b d j) (numpy rho and result)."""
         if self._mono is None:
             self.build_monopole()
         lay = self._density_layout()
-        rv = self._density_vector(rho)
-        v = np.outer(rv, rv).ravel() @ self._mono
+        rv = config.to_device(self._density_vector(rho))
+        v = (torch.outer(rv, rv).reshape(-1) @ self._mono).cpu().numpy()
         N = self.ms.norbits
         V = np.zeros((N, N))
         for o, n, off in zip(lay["orbs"], lay["n"], lay["ofs"]):
@@ -620,7 +648,7 @@ class ThreeBodyNO2B:
 
     # ------------------------------------------------------------------ NO2B two-body part
     def _compute_no2b(self, rho):
-        """Fill the cache with V3NO for every two-body channel (pn basis, normalized).
+        """Fill the cache with V3NO for every two-body channel (pn basis, normalized, on the device).
 
         V3NO^J_(pq),(p'q') = sum_ab rho_ab V(p q a; p' q' b; J) / (2J+1), with |rho_ab| < 1e-8 skipped as in
         HartreeFock::GetNormalOrderedH.  For each (J, parity), W^(T3,tc)[(A B T12), (A' B' T45)] =
@@ -629,10 +657,11 @@ class ThreeBodyNO2B:
         """
         ms = self.ms
         N = self.norb
-        pn = self._pn_table()
+        ti, dev = config.to_index, config.device
+        pn = ti(self._pn_table())
         j = self.orbs[:, 2]
         cg = self._iso_cg_table()
-        rho = np.where(np.abs(rho) < 1e-8, 0.0, rho)
+        rho_t = config.to_device(np.where(np.abs(rho) < 1e-8, 0.0, rho))
         iso = np.array([self.nlj2idx.get((int(ms.n[x]), int(ms.l[x]), int(ms.j2[x])), -1) for x in range(ms.norbits)])
         groups = {}
         for ich, info in enumerate(self.channels):
@@ -644,22 +673,24 @@ class ThreeBodyNO2B:
             W = {}
             for ich in chans:
                 info = self.channels[ich]
-                # states sorted by pair (A B T): W = sum over the c, c' of each block of (M * rho_cc')
+                # W = sum over the c, c' of each pair block (A B T) x (A' B' T') of M * rho_cc'
                 upl, pl = np.unique((info["a"] * N + info["b"]) * 2 + info["T"], return_inverse=True)
-                perm = np.argsort(pl, kind="stable")
-                starts = np.flatnonzero(np.r_[True, np.diff(pl[perm]) != 0])
-                M = self.channel_matrix(ich)[np.ix_(perm, perm)]
-                c = info["c"][perm]
-                gl = np.searchsorted(keys, upl)
+                perm = ti(np.argsort(pl, kind="stable"))
+                ids = ti(np.sort(pl))
+                M = self._matrix_on_device(ich).index_select(0, perm).index_select(1, perm)
+                c = ti(info["c"])[perm]
+                gl = ti(np.searchsorted(keys, upl))
                 for t in (0, 1):
-                    rc = rho[np.ix_(pn[c, t], pn[c, t])]
-                    if not rc.any():
+                    pc = pn[c, t]
+                    rc = rho_t.index_select(0, pc).index_select(1, pc)
+                    if not bool(rc.any()):
                         continue
-                    Wl = np.add.reduceat(np.add.reduceat(M * rc, starts, axis=0), starts, axis=1)
+                    rows = torch.zeros((len(upl), len(c)), dtype=config.DTYPE, device=dev).index_add_(0, ids, M * rc)
+                    Wl = torch.zeros((len(upl), len(upl)), dtype=config.DTYPE, device=dev).index_add_(1, ids, rows)
                     key = ((info["T3"] - 1) // 2, t)
                     if key not in W:
-                        W[key] = np.zeros((len(keys), len(keys)))
-                    W[key][np.ix_(gl, gl)] += Wl
+                        W[key] = torch.zeros((len(keys), len(keys)), dtype=config.DTYPE, device=dev)
+                    W[key].index_put_((gl[:, None], gl[None, :]), Wl, accumulate=True)
             for ch in ms.sorted_channels:
                 tbc = ms.channels[ch]
                 if tbc.J != J or tbc.parity != P:
@@ -674,8 +705,8 @@ class ThreeBodyNO2B:
                     i = np.minimum(np.searchsorted(keys, k), len(keys) - 1)
                     ok = (keys[i] == k) & (ip >= 0) & (iq >= 0)
                     swap = np.where(ip > iq, 1 - 2 * (((j[lo] + j[hi]) // 2 + J + T) % 2), 1)
-                    pos[T], fac[T] = np.where(ok, i, 0), np.where(ok, swap, 0.0)
-                V = np.zeros((tbc.nkets, tbc.nkets))
+                    pos[T], fac[T] = ti(np.where(ok, i, 0)), np.where(ok, swap, 0.0)
+                V = torch.zeros((tbc.nkets, tbc.nkets), dtype=config.DTYPE, device=dev)
                 for (T3, t), Wm in W.items():
                     for T12 in (0, 1):
                         cb = cg[tp, tq, t, T12, T3] * fac[T12]
@@ -684,15 +715,16 @@ class ThreeBodyNO2B:
                         for T45 in (0, 1):
                             ck = cg[tp, tq, t, T45, T3] * fac[T45]
                             if ck.any():
-                                V += np.outer(cb, ck) * Wm[np.ix_(pos[T12], pos[T45])]
-                V /= (2 * J + 1)
-                norm = np.where(p == q, math.sqrt(2.0), 1.0)
-                V /= norm[:, None] * norm[None, :]
-                self._no2b_cache[ch] = V
+                                V += (torch.outer(config.to_device(cb), config.to_device(ck))
+                                      * Wm.index_select(0, pos[T12]).index_select(1, pos[T45]))
+                norm = config.to_device(np.where(p == q, math.sqrt(2.0), 1.0))
+                self._no2b_cache[ch] = V / (2 * J + 1) / (norm[:, None] * norm[None, :])
 
     def no2b_channel(self, tbc, rho):
         key = (rho.shape, float(np.sum(rho)), float(np.sum(rho * np.arange(rho.size).reshape(rho.shape))))
         if key != self._rho_key:
             self._compute_no2b(rho)
             self._rho_key = key
-        return self._no2b_cache.get(tbc.index, np.zeros((tbc.nkets, tbc.nkets)))
+        if tbc.index in self._no2b_cache:
+            return self._no2b_cache[tbc.index]
+        return torch.zeros((tbc.nkets, tbc.nkets), dtype=config.DTYPE, device=config.device)
