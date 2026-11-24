@@ -124,6 +124,30 @@ peak = `torch.cuda.max_memory_allocated` over the benchmark, which includes one 
 So one H100 is about 18x faster per commutator than imsrg++ on 8 laptop cores at emax 10, and emax 14
 fits on one 80 GB card.  CPU and GPU results agree to ~5e-16 (relative).
 
+### VS-MBPT vs VS-IMSRG
+
+`scripts/vs_mbpt.py --imsrg` runs the 4th-order VS-MBPT (`solver/mbpt.py`) and the VS-IMSRG(2) of
+imsrg_toolkit (Magnus, atan core then shell-model-atan valence decoupling) from the same HF Hamiltonian.
+Ca48, fp-shell, EM1.8/2.0 NN+3N (e3max 24), hw 16, one H100 on Fir (Nov 2026; emax 14 VS-IMSRG from an
+earlier run of the same calculation, job 5547273):
+
+| | emax 10 | emax 12 | emax 14 |
+|---|---:|---:|---:|
+| read 2N + 3N files | 262 s | 638 s | 1082 s |
+| HF + normal ordering | 11 s | 25 s | 63 s |
+| VS-MBPT, H to 4th order (13 commutators) | 11.6 s | 38 s | 127 s |
+| VS-IMSRG, H (~1190 commutators) | 250 s | 726 s | 2448 s |
+| VS-MBPT / VS-IMSRG, Rp2 | 2.2 s / 48 s | 6.0 s / 147 s | 18.6 s / 504 s |
+| VS-MBPT / VS-IMSRG, E2 and GamowTeller | 43 s / 577 s, 25 s / 345 s | | |
+| whole job, VS-MBPT / VS-IMSRG (H and Rp2) | | | 22 min / 70 min |
+| peak GPU memory (whole job) | 20 GB | 27 GB | 72 GB |
+| core energy: MBPT 2nd / 3rd / 4th order, VS-IMSRG (MeV) | -333.67 / -340.85 / -342.03, -338.80 | -333.97 / -341.21 / -342.39, -339.15 | -334.01 / -341.24 / -342.39, -339.19 |
+
+Most of the VS-MBPT time for H is the one-time setup of the commutator tables in the first two-body
+commutator (24 s of the 38 s at emax 12; orders 3 and 4 together take 3.8 s), and a VS-MBPT run is
+dominated by reading the interaction files.  On the laptop CPU (16 threads, Ca48 0hw-shell) VS-MBPT
+gives H 70-110x faster than the VS-IMSRG at emax 4-8 (0.7 s / 81 s, 6.2 s / 441 s, 41 s / 3761 s).
+
 Possible further speed-ups, not done: fusing the gathers of the Pandya transformations with
 `torch.compile` (or a custom kernel), and computing the inverse transformation once per orbit
 quadruple for all J (each Z_bar element is currently gathered once per J).
