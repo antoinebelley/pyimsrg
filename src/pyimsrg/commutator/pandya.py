@@ -226,6 +226,8 @@ def add_inverse_pandya(zflat, fl, Z):
 
 def comm222_phss(X, Y, Z):
     """[X2,Y2] particle-hole term for scalar operators (Commutator::comm222_phss)."""
+    if X.particle_rank < 2 or Y.particle_rank < 2:
+        return
     ms = Z.ms
     fl = _forward_list(ms)
     Xbar, Ybar = pandya_forward(X, Y, fl)

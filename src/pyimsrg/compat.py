@@ -7,8 +7,8 @@ Scripts written for pyIMSRG run on pyimsrg, and so on GPUs, by changing their im
 The device is chosen with the environment variable ``PYIMSRG_DEVICE`` (``cpu``, ``cuda``, ``auto``).
 
 The classes keep the C++ names and methods: ModelSpace, Operator (with ``ThreeBody`` in the
-``no2b`` and ``no2bhalf`` modes), ReadWrite, HartreeFock, HFMBPT, IMSRGSolver, plus
-OperatorFromString, Trel_Op and the Commutator and BCH namespaces.  Arithmetic follows imsrg++,
+``no2b`` and ``no2bhalf`` modes), ReadWrite, HartreeFock, HFMBPT, IMSRGSolver, Generator,
+IMSRGProfiler, plus OperatorFromString, Trel_Op and the Commutator and BCH namespaces.  Arithmetic follows imsrg++,
 including the three-body part (``H *= c``, ``H += H2``), except that 16-bit three-body storage is
 promoted to 32 bits when scaled or added; set ``ThreeBodyNO2B.round_half_arithmetic = True`` to
 round like imsrg++ (see io/no2b.py).  Features pyimsrg does not have (IMSRG(3), factorized double
@@ -27,15 +27,18 @@ from .io.me2j import read_me2j
 from .io.miyagi import read_operator2b_miyagi
 from .io.no2b import ThreeBodyNO2B
 from .io.shellmodel import write_nushellx_int, write_nushellx_sps, write_tensor_tokyo, write_tokyo
-from .normal_ordering import do_normal_ordering, do_normal_ordering_core, undo_normal_ordering, undo_normal_ordering_core
+from .normal_ordering import (do_normal_ordering, do_normal_ordering_core, renormal_order_core, undo_normal_ordering,
+                              undo_normal_ordering_core)
 from .observables.basic import trel_op
 from .observables.registry import operator_from_string
 from .solver.bch import bch_product, bch_transform
+from .solver.generator import Generator as _Generator
 from .solver.magnus import IMSRGSolver as _IMSRGSolver
 from .solver.magnus import mp2_energy, mp3_energy
 
-__all__ = ["ModelSpace", "Operator", "ThreeBodyME", "ReadWrite", "HartreeFock", "HFMBPT", "IMSRGSolver",
-           "OperatorFromString", "Trel_Op", "Commutator", "BCH", "IMSRGSolverPV", "GeneratorPV", "ThreeBodyNO2B"]
+__all__ = ["ModelSpace", "Operator", "ThreeBodyME", "ReadWrite", "HartreeFock", "HFMBPT", "IMSRGSolver", "Generator",
+           "IMSRGProfiler", "OperatorFromString", "Trel_Op", "Commutator", "BCH", "IMSRGSolverPV", "GeneratorPV",
+           "ThreeBodyNO2B"]
 
 
 def _not_available(feature):
@@ -65,6 +68,13 @@ class ModelSpace(_modelspace.ModelSpace):
 
     def SetE3max(self, e3max):
         self.e3max = e3max
+
+    def SetEmax3Body(self, emax3b):
+        """The emax of the three-body operators of IMSRG(3); stored only, pyimsrg has no IMSRG(3)."""
+        self.emax_3body = emax3b
+
+    def GetEmax3Body(self):
+        return getattr(self, "emax_3body", self.emax)
 
     def SetLmax(self, lmax):
         """As ModelSpace::SetLmax: the model space is rebuilt without the orbits with l > lmax."""
@@ -374,6 +384,12 @@ class Operator:
     def UndoNormalOrderingCore(self):
         return self._normal_ordered(undo_normal_ordering_core)
 
+    def ReNormalOrderCore(self, copy_3body=False):
+        """From normal ordering w.r.t. the reference to the core in one step (the three-body part is dropped)."""
+        if copy_3body:
+            _not_available("ReNormalOrderCore(copy_3body=True)")
+        return self._normal_ordered(renormal_order_core)
+
     # ------------------------------------------------------------------ perturbation theory
     def GetMP2_Energy(self):
         return mp2_energy(self.op)
@@ -575,6 +591,63 @@ class IMSRGSolver:
         _not_available("CalculatePerturbativeTriples")
 
 
+class Generator:
+    """The IMSRG generator, for scripts that build Omega themselves (Update, UpdateGeneral)."""
+
+    def __init__(self):
+        self.gen = _Generator()
+
+    def SetType(self, gen_type):
+        self.gen.set_type(gen_type)
+
+    def GetType(self):
+        return self.gen.type
+
+    def SetDenominatorPartitioning(self, dp):
+        self.gen.set_denominator_partitioning(dp)
+
+    def SetDenominatorCutoff(self, x):
+        self.gen.denominator_cutoff = x
+
+    def SetDenominatorDelta(self, x):
+        self.gen.denominator_delta = x
+
+    def SetDenominatorDeltaIndex(self, i):
+        self.gen.denominator_delta_index = i
+
+    SetUseIsospinAveraging = staticmethod(_only_false("Isospin averaging of the generator"))
+    SetOnly1bEta = staticmethod(_only_false("SetOnly1bEta"))
+
+    def Update(self, H, Eta):
+        """Eta = eta(H)."""
+        self.gen.update(H.op, Eta.op)
+
+    def UpdateGeneral(self, H, H_denom, Eta):
+        """Eta = eta(H) with the energy denominators of H_denom."""
+        self.gen.update(H.op, Eta.op, H_denom=H_denom.op)
+
+
+class IMSRGProfiler:
+    """The timers and counters of pyimsrg (config.profiler)."""
+
+    def PrintAll(self):
+        print(config.profiler.report())
+
+    PrintTimes = PrintCounters = PrintAll
+
+    def PrintMemory(self):
+        pass
+
+    def Clear(self):
+        config.profiler.__init__()
+
+    def GetTimer(self, name):
+        return config.profiler.timer.get(name, 0.0)
+
+    def GetCounter(self, name):
+        return config.profiler.counter.get(name, 0)
+
+
 class IMSRGSolverPV:
     def __init__(self, *args, **kwargs):
         _not_available("IMSRGSolverPV (parity-violating IMSRG)")
@@ -586,12 +659,23 @@ class GeneratorPV:
 
 
 # ---------------------------------------------------------------------------------- namespaces
+def _raises(feature):
+    def f(*args, **kwargs):
+        _not_available(feature)
+    return f
+
+
 Commutator = SimpleNamespace(
     Commutator=lambda X, Y: Operator.wrap(_commutator(X.op, Y.op)),
     SetUseIMSRG3=_only_false("IMSRG(3)"),
+    SetUseIMSRG3N7=_only_false("IMSRG(3n7)"),
+    SetPerturbativeTriples=_only_false("Perturbative triples"),
+    comm223ss=_raises("comm223ss (three-body intermediates)"),
     FactorizedDoubleCommutator=SimpleNamespace(
         SetUse_1b_Intermediates=_only_false("Factorized double commutators (imsrg3f2)"),
         SetUse_2b_Intermediates=_only_false("Factorized double commutators (imsrg3f2)"),
+        comm223_231=_raises("Factorized double commutators (imsrg3f2)"),
+        comm223_232=_raises("Factorized double commutators (imsrg3f2)"),
     ),
 )
 

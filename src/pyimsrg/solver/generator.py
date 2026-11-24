@@ -130,11 +130,15 @@ class Generator:
         return self._cut(D)
 
     # ------------------------------------------------------------------ update
-    def update(self, H, Eta):
-        """Eta = eta(H) (Generator::Update)."""
+    def update(self, H, Eta, H_denom=None):
+        """Eta = eta(H) (Generator::Update).
+
+        With ``H_denom`` the energy denominators are those of H_denom and the numerators those of H
+        (Generator::UpdateGeneral, used by the perturbative Magnus expansion of solver/mbpt.py).
+        """
         Eta.erase()
         f, kind = self._etafunc()
-        self._prepare(H)
+        self._prepare(H if H_denom is None else H_denom)
         ms = H.ms
         ti = config.to_index
         if kind == "single":

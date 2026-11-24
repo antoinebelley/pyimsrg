@@ -72,3 +72,13 @@ def do_normal_ordering_core(op):
 
 def undo_normal_ordering_core(op):
     return normal_order(op, -1, op.ms.core)
+
+
+def renormal_order_core(op):
+    """Operator::ReNormalOrderCore: from normal ordering w.r.t. the reference to normal ordering w.r.t. the core.
+
+    One step, undoing the normal ordering w.r.t. the holes that are not in the core; the same as
+    ``do_normal_ordering_core(undo_normal_ordering(op))`` when the core orbits are filled in the reference.
+    """
+    core = set(op.ms.core)
+    return normal_order(op, -1, [h for h in op.ms.holes if h not in core])

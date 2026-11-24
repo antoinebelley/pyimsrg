@@ -4,6 +4,7 @@ Naming follows imsrg++: commABCss computes the C-body part of [X_A, Y_B] (and
 the symmetric [X_B, Y_A] piece where applicable) and adds it to Z.
 All operators here are scalars (rank_J = rank_T = parity = 0), not reduced.
 """
+import copy
 import math
 
 import numpy as np
@@ -200,13 +201,15 @@ def comm222_pp_hh_221ss(X, Y, Z):
                 mhh = mhh - Yb[:, hht] @ (whh[:, None] * Xb[hht])
         Mpp[off:off + nr * nc] = mpp.reshape(-1)
         Mhh[off:off + nr * nc] = mhh.reshape(-1)
-    Z.two.data += Mpp - Mhh
     # one-body part: z_ij = 1/(2j_i+1) sum_c sum_J (2J+1) [n_c Mpp_cicj + nbar_c Mhh_cicj]
     n = ms.occ
     nc = np.where(np.abs(n) > 1e-9, n, 0.0)
     nbar = np.where(np.abs(1 - n) > 1e-9, 1 - n, 0.0)
     K = get_contraction12(lay, (Z.rank_T, Z.parity), "diag")
     dZ = K(Mpp, config.to_device(np.diag(nc)), herm_y=Z.herm) + K(Mhh, config.to_device(np.diag(nbar)), herm_y=Z.herm)
+    Mpp -= Mhh                 # Z2 += Mpp - Mhh, without a third two-body-sized buffer
+    del Mhh
+    Z.two.data += Mpp
     _add_one_body_upper(Z, dZ)
 
 
@@ -226,6 +229,18 @@ def hermitian_parts(op):
     return parts
 
 
+def _drop_zero_two_body(op):
+    """op, or a shallow copy with particle rank 1 when its two-body part is identically zero.
+
+    The terms with two-body parts on both sides are then skipped, which makes commutators with a one-body
+    operator (the [Omega, H0] of the perturbative Magnus expansion) cheap.  The result is unchanged.
+    """
+    if op.particle_rank > 1 and not bool(op.two.data.any()):
+        op = copy.copy(op)
+        op.particle_rank = 1
+    return op
+
+
 def commutator_scalar_scalar(X, Y, terms=None):
     """Z = [X, Y] for scalar, non-reduced X and Y (CommutatorScalarScalar).
 
@@ -241,6 +256,7 @@ def commutator_scalar_scalar(X, Y, terms=None):
         Z.herm = 0
         return Z
     from ..operator import Operator
+    X, Y = _drop_zero_two_body(X), _drop_zero_two_body(Y)
     ms = Y.ms
     Z = Operator(ms, 0, 0, 0, 2)
     if X.herm * Y.herm == 1:

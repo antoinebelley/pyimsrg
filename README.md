@@ -179,8 +179,8 @@ it rounds like imsrg++ and reproduces its numbers exactly.
 
 `pyimsrg.compat` provides the interface of the imsrg++ Python bindings: `ModelSpace`, `Operator`
 (with `ThreeBody.SetMode("no2b" | "no2bhalf")`, `ReadFile`, and the `*=`, `+=` arithmetic),
-`ReadWrite`, `HartreeFock`, `HFMBPT`, `IMSRGSolver`, `OperatorFromString`, `Trel_Op`, `Commutator`
-and `BCH`, with the C++ method names.  A script runs on pyimsrg by changing its import:
+`ReadWrite`, `HartreeFock`, `HFMBPT`, `IMSRGSolver`, `Generator`, `IMSRGProfiler`, `OperatorFromString`,
+`Trel_Op`, `Commutator` and `BCH`, with the C++ method names.  A script runs on pyimsrg by changing its import:
 
 ```python
 from pyimsrg.compat import *        # instead of: from pyIMSRG import *
@@ -191,6 +191,35 @@ imsrg_toolkit (`imsrg.py`) reproduce imsrg++ to ~1e-12 (energies, MP2, MP3, `.sn
 `tests/test_compat.py`).  imsrg3f2 (factorized double commutators, hunter-gatherer, perturbative
 triples) and the parity-violating solvers (`IMSRGSolverPV`, `GeneratorPV`) are not available and raise
 `NotImplementedError`; switching the factorized commutators off (`SetUse_1b_Intermediates(False)`) is accepted.
+
+### Valence-space MBPT (VS-MBPT.py)
+
+`pyimsrg.solver.mbpt.VSMBPT` is the perturbative Magnus expansion of the VS-MBPT.py script: the Magnus
+operator is built order by order in the two-body part of the normal-ordered Hamiltonian (shell-model
+generator, Moller-Plesset denominators of its one-body part), and H and any operator are transformed through
+4th order with the IMSRG(2) commutators.  The commutators with the same Omega on the left are summed before
+they are evaluated, so H to 4th order takes 9 commutators of two-body operators (18 in the script) plus 4
+cheap ones with the one-body H0.
+
+```python
+from pyimsrg.solver.mbpt import VSMBPT
+from pyimsrg.normal_ordering import renormal_order_core
+mbpt = VSMBPT(HNO, order=4)              # generator="shell-model", partitioning="Moller_Plesset"
+mbpt.solve()                             # Omega_1 ... Omega_4 and the corrections H_2 ... H_4
+Hpt = mbpt.hamiltonians()                # [HNO, ..., HNO + H_2 + H_3 + H_4]: orders 1 ... 4
+Xpt = mbpt.transform(X)                  # an operator to orders 0 ... 4
+write_tokyo(renormal_order_core(Hpt[3]), "PT4.snt", "", file2, file3)
+```
+
+`iter_hamiltonians()` and `iter_transform(X)` give the same operators one at a time.  The sums needed at the
+next orders are formed as soon as their terms exist, so about a dozen two-body operators are alive at once
+(4 GB each at emax 14).
+
+`scripts/vs_mbpt.py` runs the whole calculation (interaction, HF, VS-MBPT, `.snt` files with the names of
+VS-MBPT.py) and with `--imsrg` the VS-IMSRG(2) of imsrg_toolkit from the same HF Hamiltonian, for comparison.
+The script itself also runs unchanged with `from pyimsrg.compat import *` (approx `imsrg2`; the imsrg3f2
+corrections raise `NotImplementedError`).  Both reproduce the imsrg++ bindings to ~1e-13 for H and Rp2 at
+every order (`tests/test_mbpt.py`, and Ca48 in the 0hw-shell with the EM1.8/2.0 NN+3N interaction at emax 4).
 
 ## What is supported
 
