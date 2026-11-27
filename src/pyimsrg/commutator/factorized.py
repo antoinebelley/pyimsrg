@@ -1,0 +1,690 @@
+"""Factorized double commutators [Eta, [Eta, Gamma]_3b]_{1b,2b} of the IMSRG(3f2) approximation.
+
+Port of Commutator/FactorizedDoubleCommutator.cc (B. C. He and S. R. Stroberg, PRC 110, 044317 (2024)).
+The three-body part of [Eta, Gamma] is never built: inserting its expression into the second commutator,
+the diagrams factorize into one-body ("chi1b", fast) or two-body ("chi2b", slow) intermediates.
+
+    comm223_231(Eta, Gamma, Z):  Z_1b += [Eta, [Eta, Gamma]_3b]_1b
+    comm223_232(Eta, Gamma, Z):  Z_2b += [Eta, [Eta, Gamma]_3b]_2b
+
+As in imsrg++, the hermiticity used for Z is that of Gamma (Eta anti-hermitian), the operators are scalars,
+and the module switches ``use_1b_intermediates`` / ``use_2b_intermediates`` select the topologies.
+
+The 1b-intermediate topologies are written with the kernels of the IMSRG(2) commutators:
+per-channel products  A diag(w) B  of two-body blocks (as the pp/hh ladder), the one-body contraction
+sum_ab M_ab sum_J (2J+1)/(2j_i+1) Y^J(ia,jb) (kernels.Contraction12) and the one-body operator lifted to the
+two-body space (scalar.Lifted1b, as comm122).  The matrix elements of the C++ code are unnormalized and summed
+over ordered orbit pairs; a sum over the kets of a channel with weight 2 is the same thing.
+"""
+import numpy as np
+import torch
+
+from .. import config
+from ..kernels import get_contraction12
+from .pandya import CHUNK, SQRT2, _sixj_base
+from .scalar import _lifted
+from .tables import expand, gather, get_layout_tables, get_tables, weighted_chunks
+
+# switches of imsrg++ (Commutator::FactorizedDoubleCommutator), same defaults
+use_1b_intermediates = True
+use_2b_intermediates = True
+use_goose_tank_only_1b = False
+
+
+def _sign(op):
+    return 1 if op.herm == 1 else -1
+
+
+def _pair_weights(ms, tbc):
+    """(n_p n_q, nbar_p nbar_q) for the kets of a channel, on the device."""
+    n = ms.occ
+    p, q = tbc.p, tbc.q
+    P = n[p] * n[q]
+    Q = (1 - n[p]) * (1 - n[q])
+    return config.to_device(P), config.to_device(Q)
+
+
+def _products(A, B, weights):
+    """Flat buffers (in the scalar layout) of A_J diag(w) B_J for each weight function w(ms, tbc)."""
+    ms = A.ms
+    lay = A.layout
+    out = [torch.zeros_like(A.two.data) for _ in weights]
+    for ib, (chb, chk) in enumerate(lay.blocks):
+        tbc = ms.channels[chb]
+        Ab, Bb = A.two.block(ib), B.two.get_block(chb, chk)
+        off = lay.offsets[ib]
+        n = Ab.numel()
+        for buf, w in zip(out, weights):
+            buf[off:off + n] = (Ab @ (w(ms, tbc)[:, None] * Bb)).reshape(-1)
+    return out
+
+
+def _w2P(ms, tbc):
+    return 2 * _pair_weights(ms, tbc)[0]
+
+
+def _w2Q(ms, tbc):
+    return 2 * _pair_weights(ms, tbc)[1]
+
+
+def _add_one_body_lower(Z, dZ, h):
+    """Z1 += dZ for the lower triangle (q <= p) and h times its transpose above (the C++ loop order)."""
+    L = torch.tril(dZ, diagonal=-1)
+    Z.one += L + torch.diag(torch.diagonal(dZ)) + h * L.T
+
+
+def _diag(v):
+    return config.to_device(np.diag(v))
+
+
+def _check(Eta, Gamma, Z):
+    for op in (Eta, Gamma, Z):
+        if not op.is_scalar:
+            raise NotImplementedError("Factorized double commutators are implemented for scalar operators only")
+
+
+# ----------------------------------------------------------------------------- [Eta,[Eta,Gamma]_3b]_1b
+
+def comm223_231_chi1b(Eta, Gamma, Z):
+    """Diagrams I (goose tank) and III of the one-body part, with one-body intermediates."""
+    ms = Z.ms
+    hEta, hZ = _sign(Eta), _sign(Gamma)
+    lay = Eta.layout
+    K_diag = get_contraction12(lay, (0, 0), "diag")
+    K = get_contraction12(lay, (0, 0), (0, 0))
+    n = ms.occ
+
+    # Diagram I: Chi_a(d,e) = 1/(2j_d+1) sum_b sum_J [2 (Eta_nnnn Eta + h.c.)]^J(bd,be) (2J+1),
+    # Eta_nnnn(x,y) = (P_x Q_y - Q_x P_y) Eta(x,y)
+    Y = torch.zeros_like(Eta.two.data)
+    for ib, (chb, chk) in enumerate(lay.blocks):
+        tbc = ms.channels[chb]
+        E = Eta.two.block(ib)
+        P, Q = _pair_weights(ms, tbc)
+        Ennnn = P[:, None] * E * Q[None, :] - Q[:, None] * E * P[None, :]
+        tmp = 2 * (Ennnn @ E)
+        off = lay.offsets[ib]
+        Y[off:off + E.numel()] = (tmp + tmp.T).reshape(-1)
+    chi_a = K_diag(Y, _diag(np.ones(ms.norbits)))
+    # Z_pq += 1/2 sum_de Chi_a(d,e) sum_J (2J+1)/(2j_p+1) Gamma^J(ep,dq)
+    _add_one_body_lower(Z, 0.5 * K(Gamma.two.data, chi_a.T, herm_y=Gamma.herm), hZ)
+    if use_goose_tank_only_1b:
+        return
+
+    # Diagram III: Chi_b(d,e) = 1/(2j_d+1) sum_J (2J+1) sum_a sum_bc (nbar_a nbar_e n_b n_c - nbar_b nbar_c n_a n_e)
+    #                           Eta^J(bc,ae) Gamma^J(ad,bc)
+    M1, M2 = _products(Gamma, Eta, (_w2P, _w2Q))
+    nbar = 1 - n
+    chi_b = (K_diag(M1, _diag(nbar)) * config.to_device(nbar)[None, :]
+             - K_diag(M2, _diag(n)) * config.to_device(n)[None, :])
+    M = chi_b.T + hEta * hZ * chi_b
+    _add_one_body_lower(Z, 0.5 * K(Eta.two.data, M, herm_y=Eta.herm), hZ)
+
+
+# ----------------------------------------------------------------------------- full Pandya transforms
+
+class FullPandya:
+    """Element lists of the full cross-coupled matrices of a scalar operator, for every CC channel:
+
+        Xbar^Jcc[(a,b),(c,d)] = - sum_J (2J+1) {ja jb Jcc; jc jd J} X^J(ad, cb)       (X unnormalized)
+
+    as 2n x 2n matrices (n kets (p,q) of the channel, then the same kets as (q,p)); the second-half rows and
+    columns of p == q kets are zero, as in imsrg++ (so sums over the doubled index count each ordering once).
+    """
+
+    def __init__(self, ms):
+        a_l, b_l, c_l, d_l, J_l, pos_l = [], [], [], [], [], []
+        self.channels = []          # (ch, offset, n, J)
+        self.offset = {}
+        off = 0
+        for ch in ms.sorted_cc_channels:
+            tbc = ms.cc_channels[ch]
+            n = tbc.nkets
+            if n == 0:
+                continue
+            P = np.concatenate([tbc.p, tbc.q])
+            Q = np.concatenate([tbc.q, tbc.p])
+            ok = np.concatenate([np.ones(n, dtype=bool), tbc.p != tbc.q])
+            r, k = np.meshgrid(np.arange(2 * n), np.arange(2 * n), indexing="ij")
+            keep = ok[r] & ok[k]
+            a_l.append(P[r][keep]); b_l.append(Q[r][keep]); c_l.append(P[k][keep]); d_l.append(Q[k][keep])
+            J_l.append(np.full(int(keep.sum()), tbc.J))
+            pos_l.append(off + (r * 2 * n + k)[keep])
+            self.channels.append((ch, off, n, tbc.J))
+            self.offset[ch] = off
+            off += 4 * n * n
+        self.size = off
+        cat = (lambda xs: np.concatenate(xs) if xs else np.zeros(0, dtype=np.int64))
+        a, b, c, d = cat(a_l), cat(b_l), cat(c_l), cat(d_l)
+        dev = config.device
+        self.a, self.b, self.c, self.d = (torch.as_tensor(x.astype(np.int64), device=dev) for x in (a, b, c, d))
+        self.Jcc = torch.as_tensor(cat(J_l).astype(np.int64), device=dev)
+        self.pos = torch.as_tensor(cat(pos_l).astype(np.int64), device=dev)
+        j2 = ms.j2
+        nJ = (np.minimum(j2[a] + j2[d], j2[c] + j2[b]) - np.maximum(abs(j2[a] - j2[d]), abs(j2[c] - j2[b]))) // 2 + 1
+        self.chunks = weighted_chunks(np.maximum(nJ, 0), CHUNK)
+        # occupation weights over the doubled kets: A = n_x nbar_y, B = nbar_x n_y for (x, y)
+        self.cc_pairs = {ch: (np.concatenate([ms.cc_channels[ch].p, ms.cc_channels[ch].q]),
+                              np.concatenate([ms.cc_channels[ch].q, ms.cc_channels[ch].p]))
+                         for ch, _, _, _ in self.channels}
+
+
+def _full_pandya(ms):
+    if "fullpandya" not in ms.cache:
+        ms.cache["fullpandya"] = FullPandya(ms)
+    return ms.cache["fullpandya"]
+
+
+def pandya_full(X, fp):
+    """Flat buffer of the full cross-coupled matrices of the scalar operator X (layout of FullPandya)."""
+    ms = X.ms
+    tab = get_tables(ms)
+    lt = get_layout_tables(X.layout)
+    N = ms.norbits
+    six = tab.sixj_w
+    ket_local, chan, pphase = tab.ket_local.reshape(-1), tab.chan.reshape(-1), tab.pair_phase.reshape(-1)
+    bid = torch.diagonal(lt.bid).contiguous()
+    xd = X.two.data
+    out = torch.zeros(fp.size, dtype=config.DTYPE, device=config.device)
+    for s, e in fp.chunks:
+        a, b, c, d = fp.a[s:e], fp.b[s:e], fp.c[s:e], fp.d[s:e]
+        ja, jb, jc, jd = tab.j2[a], tab.j2[b], tab.j2[c], tab.j2[d]
+        Jmin = torch.maximum(torch.abs(ja - jd), torch.abs(jc - jb)) // 2
+        Jmax = torch.minimum(ja + jd, jc + jb) // 2
+        ei, J = expand(Jmin, (Jmax - Jmin + 1).clamp(min=0))
+        ad = gather(a * N + d, ei) + J * (N * N)
+        cb = gather(c * N + b, ei) + J * (N * N)
+        lb, lk, ch = gather(ket_local, ad), gather(ket_local, cb), gather(chan, ad)
+        ok = (lb >= 0) & (lk >= 0) & (ch == gather(chan, cb))
+        blk = gather(bid, torch.where(ok, ch, 0))
+        ok &= blk >= 0
+        blk = torch.where(ok, blk, 0)
+        flat = torch.where(ok, gather(lt.offsets, blk) + lb * gather(lt.ncols, blk) + lk, 0)
+        s6 = gather(_sixj_base(tab, tab.jidx[a], tab.jidx[b], fp.Jcc[s:e], tab.jidx[c], tab.jidx[d]), ei)
+        w = torch.where(ok, -gather(six, s6 + J) * gather(pphase, ad) * gather(pphase, cb), 0.0)
+        xs = torch.zeros(e - s, dtype=config.DTYPE, device=config.device).index_add_(0, ei, w * gather(xd, flat))
+        norm = torch.where(a == d, SQRT2, 1.0) * torch.where(c == b, SQRT2, 1.0)
+        out[fp.pos[s:e]] = xs * norm
+    return out
+
+
+def _cc_ph_weights(ms, fp, ch):
+    """A = n_x nbar_y and B = nbar_x n_y over the doubled kets (x, y) of CC channel ch."""
+    x, y = fp.cc_pairs[ch]
+    n = ms.occ
+    return config.to_device(n[x] * (1 - n[y])), config.to_device((1 - n[x]) * n[y])
+
+
+class _Gather231:
+    """Index lists of diagrams IIa and IIc of comm223_231_chi2b: for p, q in the same one-body channel,
+
+        z_pq = 1/(2j_p+1) sum_e sum_Jt [  EEG(pe,qe)  (p<=e)  or  -hGamma EEG(ep,eq)  (p>e)
+                                       - EEG(eq,ep)  (e<=q)  or  +hGamma EEG(qe,pe)  (e>q) ]
+
+    with EEG the n x 2n products of each CC channel (rows: kets with first index <= second).
+    """
+
+    def __init__(self, ms, fp):
+        N = ms.norbits
+        pq = np.argwhere(ms.one_body_mask(0, 0, 0))
+        P, Q = pq[:, 0], pq[:, 1]
+        E = np.arange(N)
+        P3, Q3, E3 = (np.repeat(P, N), np.repeat(Q, N), np.tile(E, len(P)))
+        j2 = ms.j2
+        lo = np.abs(j2[P3] - j2[E3]) // 2
+        cnt = (j2[P3] + j2[E3]) // 2 - lo + 1
+        idx = np.repeat(np.arange(len(P3)), cnt)
+        Jt = lo[idx] + (np.arange(len(idx)) - np.repeat(np.cumsum(cnt) - cnt, cnt))
+        p, q, e = P3[idx], Q3[idx], E3[idx]
+        ch = ms.cc_pair_channel(Jt, p, e)
+        n2 = np.array([2 * ms.cc_channels[c].nkets for c in range(len(ms.cc_channels))])[ch]
+        off = np.array([fp.offset.get(c, 0) // 2 for c in range(len(ms.cc_channels))])[ch]   # n x 2n blocks
+        loc = ms.cc_local
+        def el(r1, r2, c1, c2):
+            return off + loc[Jt, r1, r2] * n2 + loc[Jt, c1, c2]
+        t1 = np.where(p <= e, el(p, e, q, e), el(e, p, e, q))
+        t2 = np.where(e <= q, el(e, q, e, p), el(q, e, p, e))
+        self.target = config.to_index(np.concatenate([p * N + q, p * N + q]))
+        self.flat = config.to_index(np.concatenate([t1, t2]))
+        # coefficient = c0 + hGamma * ch
+        self.c0 = config.to_device(np.concatenate([np.where(p <= e, 1.0, 0.0), np.where(e <= q, -1.0, 0.0)]))
+        self.ch = config.to_device(np.concatenate([np.where(p <= e, 0.0, -1.0), np.where(e <= q, 0.0, 1.0)]))
+        self.inv = config.to_device(1.0 / (j2[np.concatenate([p, p])] + 1.0))
+        self.N = N
+
+
+def _gather231(ms, fp):
+    if "gather231" not in ms.cache:
+        ms.cache["gather231"] = _Gather231(ms, fp)
+    return ms.cache["gather231"]
+
+
+def comm223_231_chi2b(Eta, Gamma, Z):
+    """Diagrams IIa-IId of the one-body part, with two-body intermediates."""
+    ms = Z.ms
+    hGamma = _sign(Gamma)
+    hZ = hGamma
+    lay = Eta.layout
+    K_diag = get_contraction12(lay, (0, 0), "diag")
+
+    # IIb and IId: Chi = Eta (Eta o F) Gamma + hGamma (...)^T per channel, F(x,y) = P_x Q_y - Q_x P_y;
+    # z_pq = 1/4 * 1/(2j_p+1) sum_c sum_J 4 (2J+1) Chi^J(cp, cq)
+    Y = torch.zeros_like(Eta.two.data)
+    for ib, (chb, chk) in enumerate(lay.blocks):
+        tbc = ms.channels[chb]
+        E = Eta.two.block(ib)
+        P, Q = _pair_weights(ms, tbc)
+        F = P[:, None] * Q[None, :] - Q[:, None] * P[None, :]
+        chi = (E @ (E * F)) @ Gamma.two.get_block(chb, chk)
+        off = lay.offsets[ib]
+        Y[off:off + E.numel()] = (chi + hGamma * chi.T).reshape(-1)
+    _add_one_body_lower(Z, K_diag(Y, _diag(np.ones(ms.norbits))), hZ)
+    del Y
+
+    # IIa and IIc: cross-coupled products EEG = (2J+1) Etabar[:n] (Etabar o O) Gammabar per CC channel
+    fp = _full_pandya(ms)
+    XB = pandya_full(Eta, fp)
+    YB = pandya_full(Gamma, fp)
+    eeg = torch.zeros(fp.size // 2, dtype=config.DTYPE, device=config.device)
+    for ch, off, n, J in fp.channels:
+        Xb = XB[off:off + 4 * n * n].view(2 * n, 2 * n)
+        Yb = YB[off:off + 4 * n * n].view(2 * n, 2 * n)
+        A, B = _cc_ph_weights(ms, fp, ch)
+        O = A[:, None] * B[None, :] - B[:, None] * A[None, :]
+        EE = (2 * J + 1) * (Xb[:n] @ (Xb * O))
+        eeg[off // 2:off // 2 + 2 * n * n] = (EE @ Yb).reshape(-1)
+    del XB, YB
+    g = _gather231(ms, fp)
+    vals = (g.c0 + hGamma * g.ch) * g.inv * eeg[g.flat]
+    dZ = torch.zeros(g.N * g.N, dtype=config.DTYPE, device=config.device).index_add_(0, g.target, vals)
+    _add_one_body_lower(Z, dZ.view(g.N, g.N), hZ)
+
+
+# ----------------------------------------------------------------------------- [Eta,[Eta,Gamma]_3b]_2b
+
+def _add_two_body_upper(Z, ib, D):
+    """Z2 block += D for the upper triangle (ket >= bra) and its mirror with the hermiticity of Z (AddToTBME)."""
+    U = torch.triu(D)
+    blk = Z.two.block(ib)
+    blk += U
+    if Z.herm != 0:
+        blk += Z.herm * torch.triu(D, diagonal=1).T
+
+
+def comm223_232_chi1b(Eta, Gamma, Z):
+    """Diagrams Ia, Ib, IVa, IVb of the two-body part, with the one-body intermediates CHI_I and CHI_II."""
+    ms = Z.ms
+    hEta, hZ = _sign(Eta), _sign(Gamma)
+    lay = Eta.layout
+    K_diag = get_contraction12(lay, (0, 0), "diag")
+    n = ms.occ
+    nbar = 1 - n
+    # CHI_I(p,q)  = 1/2 sum_J (2J+1)/(2j_q+1) [ sum_a nbar_a sum_ij n_i n_j Eta(ap,ij) Eta(ij,aq)
+    #                                          + sum_i n_i sum_ab nbar_a nbar_b Eta(ip,ab) Eta(ab,iq) ]
+    # CHI_II: the same with Gamma(ap,ij), Gamma(ip,ab) in place of the first Eta
+    EP, EQ = _products(Eta, Eta, (_w2P, _w2Q))
+    GP, GQ = _products(Gamma, Eta, (_w2P, _w2Q))
+    chi_I = 0.5 * (K_diag(EP, _diag(nbar)) + K_diag(EQ, _diag(n)))
+    chi_II = 0.5 * (K_diag(GP, _diag(nbar)) + K_diag(GQ, _diag(n)))
+    del EP, EQ, GP, GQ
+
+    # Z_pqrs += sum_b [CHI_I(p,b) G_bqrs + CHI_I(q,b) G_pbrs + G_pqbs CHI_I(b,r) + G_pqrb CHI_I(b,s)]
+    #         - hEta hZ [CHI_II(b,p) E_bqrs + CHI_II(b,q) E_pbrs] - [E_pqbs CHI_II(b,r) + E_pqrb CHI_II(b,s)]
+    # With T(X) the lifted one-body operator (W = Y2 T(X): W_{:,rs} = sum_b Y_{:,bs} X_br + Y_{:,rb} X_bs):
+    # Z2 += T(CHI_I^T)^T G + G T(CHI_I) - hEta hZ T(CHI_II)^T E - E T(CHI_II)
+    L = _lifted(ms)
+    for ib, (chb, chk) in enumerate(Z.layout.blocks):
+        if chb not in L.per_channel:
+            continue
+        G = Gamma.two.get_block(chb, chk)
+        E = Eta.two.get_block(chb, chk)
+        TI_t = L.matrix_T(chb, chi_I)            # T(CHI_I)^T
+        TIT_t = L.matrix_T(chb, chi_I.T.contiguous())
+        TII_t = L.matrix_T(chb, chi_II)
+        D = torch.sparse.mm(TIT_t, G) + torch.sparse.mm(TI_t, G.T.contiguous()).T
+        D -= hEta * hZ * torch.sparse.mm(TII_t, E)
+        D -= torch.sparse.mm(TII_t, E.T.contiguous()).T
+        _add_two_body_upper(Z, ib, D)
+
+
+# ----------------------------------------------------------------------------- comm223_232 with 2b intermediates
+#
+# The compact formulation of the imsrg++ reference (written there for isospin-changing Gamma, and identical
+# to its long scalar code for scalar operators, checked element by element): cross-coupled (CC) matrices
+# E, G of Eta and Gamma, occupation-weighted products, and recouplings between CC and standard channels.
+# All matrices of a channel are "doubled": 2n x 2n over the kets (p,q) and then (q,p), with zero second-half
+# rows/columns for p == q.  One engine evaluates every recoupling,
+#     out[e] += coef * outer(e) * sum_K (2K+1) {j_o0 j_o1 J; j_o2 j_o3 K} * phase(K) * src[(r0,r1),(c0,c1)]^K
+# with the orbit labels o, r, c taken from the output element (a, b, c, d) of angular momentum J.
+
+class _StdDoubled:
+    """Offsets of the doubled (2n x 2n) buffers of the standard channels, and the S matrices that map the
+    stored (normalized, p <= q) blocks to unnormalized doubled ones: X_dbl = S X S^T."""
+
+    def __init__(self, ms):
+        nch = ms.n_channels
+        self.off = np.zeros(nch, dtype=np.int64)
+        self.n2 = np.zeros(nch, dtype=np.int64)
+        self.channels = []
+        self.S = {}
+        off = 0
+        for ch in range(nch):
+            tbc = ms.channels[ch]
+            n = tbc.nkets
+            if n == 0:
+                continue
+            self.off[ch], self.n2[ch] = off, 2 * n
+            self.channels.append((ch, off, n, tbc.J))
+            pp, qq = tbc.p, tbc.q
+            norm = np.where(pp == qq, SQRT2, 1.0)
+            ph = np.where(((ms.j2[pp] + ms.j2[qq]) // 2 - tbc.J) % 2 == 0, -1.0, 1.0)   # |qp J> = ph |pq J>
+            S = np.zeros((2 * n, n))
+            S[np.arange(n), np.arange(n)] = norm
+            S[n + np.arange(n), np.arange(n)] = np.where(pp == qq, 0.0, ph * norm)
+            self.S[ch] = config.to_device(S)
+            off += 4 * n * n
+        self.size = off
+        self.off_t, self.n2_t = config.to_index(self.off), config.to_index(self.n2)
+
+
+def _std_doubled(ms):
+    if "stddoubled" not in ms.cache:
+        ms.cache["stddoubled"] = _StdDoubled(ms)
+    return ms.cache["stddoubled"]
+
+
+def _cc_offsets(ms, fp):
+    """Dense per-CC-channel offsets and 2n of the FullPandya layout, on the device."""
+    if "cc_dbl_off" not in ms.cache:
+        off = np.zeros(len(ms.cc_channels), dtype=np.int64)
+        n2 = np.zeros(len(ms.cc_channels), dtype=np.int64)
+        for ch, o, n, J in fp.channels:
+            off[ch], n2[ch] = o, 2 * n
+        ms.cache["cc_dbl_off"] = (config.to_index(off), config.to_index(n2))
+    return ms.cache["cc_dbl_off"]
+
+
+class _StdElements:
+    """All elements (rows and columns p <= q) of the blocks of the scalar layout, with orbits and J."""
+
+    def __init__(self, layout):
+        ms = layout.ms
+        A, B, C, D, J, pos = [], [], [], [], [], []
+        for ib, (chb, chk) in enumerate(layout.blocks):
+            tbc = ms.channels[chb]
+            n = tbc.nkets
+            r, k = np.meshgrid(np.arange(n), np.arange(n), indexing="ij")
+            A.append(tbc.p[r].ravel()); B.append(tbc.q[r].ravel()); C.append(tbc.p[k].ravel()); D.append(tbc.q[k].ravel())
+            J.append(np.full(n * n, tbc.J)); pos.append(layout.offsets[ib] + (r * n + k).ravel())
+        cat = (lambda xs: np.concatenate(xs).astype(np.int64) if xs else np.zeros(0, dtype=np.int64))
+        self.a, self.b, self.c, self.d, self.J, self.pos = (config.to_index(cat(x)) for x in (A, B, C, D, J, pos))
+        self.norm = 1.0 / torch.sqrt((1.0 + (self.a == self.b).to(config.DTYPE)) * (1.0 + (self.c == self.d).to(config.DTYPE)))
+
+
+def _std_elements(layout):
+    key = ("std_elements", layout.rank_J, layout.rank_T, layout.parity)
+    if key not in layout.ms.cache:
+        layout.ms.cache[key] = _StdElements(layout)
+    return layout.ms.cache[key]
+
+
+ECHUNK = 1 << 17
+
+
+def _phase(tab, x, y, K):
+    """(-1)^((j_x + j_y)/2 - K) (ModelSpace::phase of imsrg++)."""
+    return torch.where(((tab.j2[x] + tab.j2[y]) // 2 - K) % 2 == 0, 1.0, -1.0)
+
+
+def _recouple(ms, src, kind, labels, J, terms, n_out):
+    """Evaluate sum_terms coef * outer * sum_K (2K+1) 6j * phase * src[...] for every output element.
+
+    labels: (a, b, c, d) int64 tensors of the output elements; J: their angular momentum.
+    terms: (o6, row, col, phase, coef, outer) with o6/row/col index tuples into the labels, phase a label pair
+           (or None) for (-1)^((j+j)/2-K), coef a float, outer a function(labels, J) -> tensor or None.
+    kind: "cc" (src in the FullPandya layout) or "std" (src in the _StdDoubled layout).
+    """
+    tab = get_tables(ms)
+    N = ms.norbits
+    six = tab.sixj_w
+    if kind == "cc":
+        off_t, n2_t = _cc_offsets(ms, _full_pandya(ms))
+        chan_t, loc_t = tab.cc_chan.reshape(-1), tab.cc_local.reshape(-1)
+    else:
+        dbl = _std_doubled(ms)
+        off_t, n2_t = dbl.off_t, dbl.n2_t
+        chan_t, loc_t = tab.chan.reshape(-1), tab.ket_local.reshape(-1)
+    out = torch.zeros(n_out, dtype=config.DTYPE, device=config.device)
+
+    def lookup(K, x, y):
+        idx = K * (N * N) + x * N + y
+        ch, loc = gather(chan_t, idx), gather(loc_t, idx)
+        if kind == "std":
+            loc = torch.where((loc >= 0) & (x > y), loc + gather(n2_t, ch) // 2, loc)
+        return ch, loc
+
+    for s in range(0, n_out, ECHUNK):
+        e = min(s + ECHUNK, n_out)
+        lab = [t[s:e] for t in labels]
+        Jc = J[s:e]
+        for o6, row, col, ph, coef, outer in terms:
+            x0, x1, x2, x3 = (lab[i] for i in o6)
+            j0, j1, j2_, j3 = tab.j2[x0], tab.j2[x1], tab.j2[x2], tab.j2[x3]
+            lo = torch.maximum(torch.abs(j0 - j3), torch.abs(j1 - j2_)) // 2
+            hi = torch.minimum(j0 + j3, j1 + j2_) // 2
+            ei, K = expand(lo, (hi - lo + 1).clamp(min=0))
+            if len(ei) == 0:
+                continue
+            chr_, lr = lookup(K, gather(lab[row[0]], ei), gather(lab[row[1]], ei))
+            chc, lc = lookup(K, gather(lab[col[0]], ei), gather(lab[col[1]], ei))
+            ok = (lr >= 0) & (lc >= 0) & (chr_ == chc)
+            chr_ = torch.where(ok, chr_, 0)
+            flat = torch.where(ok, gather(off_t, chr_) + lr * gather(n2_t, chr_) + lc, 0)
+            s6 = gather(_sixj_base(tab, tab.jidx[x0], tab.jidx[x1], Jc, tab.jidx[x2], tab.jidx[x3]), ei) + K
+            w = gather(six, s6)
+            if ph is not None:
+                w = w * _phase(tab, gather(lab[ph[0]], ei), gather(lab[ph[1]], ei), K)
+            val = torch.where(ok, w * gather(src, flat), 0.0)
+            acc = torch.zeros(e - s, dtype=config.DTYPE, device=config.device).index_add_(0, ei, val)
+            if outer is not None:
+                acc = acc * outer(lab, Jc)
+            out[s:e] += coef * acc
+    return out
+
+
+def _cc_labels(fp):
+    return (fp.a, fp.b, fp.c, fp.d), fp.Jcc
+
+
+def _cc_from(ms, src, kind, terms):
+    """A CC buffer (FullPandya layout) from recouplings of ``src``."""
+    fp = _full_pandya(ms)
+    labels, J = _cc_labels(fp)
+    vals = _recouple(ms, src, kind, labels, J, terms, len(fp.a))
+    out = torch.zeros(fp.size, dtype=config.DTYPE, device=config.device)
+    out[fp.pos] = vals
+    return out
+
+
+_ALL = (0, 1, 2, 3)
+
+
+def _std_from_cc(ms, layout, src, f, coef, phase_ab=False):
+    """Standard-layout flat buffer: coef * [ph_ab(J)] * anti(J, a,b,c,d, f) / sqrt((1+d_ab)(1+d_cd)),
+    f = (o6, row, col, ph) applied to the CC buffer src, for every element of the scalar ``layout``."""
+    tab = get_tables(ms)
+    el = _std_elements(layout)
+    labels = (el.a, el.b, el.c, el.d)
+
+    def phab(lab, J):
+        return torch.where(((tab.j2[lab[0]] + tab.j2[lab[1]]) // 2 - J) % 2 == 0, 1.0, -1.0)
+
+    def phcd(lab, J):
+        return torch.where(((tab.j2[lab[2]] + tab.j2[lab[3]]) // 2 - J) % 2 == 0, 1.0, -1.0)
+
+    outers = {None: None, "ab": lambda lab, J: -phab(lab, J), "cd": lambda lab, J: -phcd(lab, J),
+              "abcd": lambda lab, J: phab(lab, J) * phcd(lab, J)}
+    o6, row, col, ph = f
+    terms = []
+    for perm, which in [((0, 1, 2, 3), None), ((1, 0, 2, 3), "ab"), ((0, 1, 3, 2), "cd"), ((1, 0, 3, 2), "abcd")]:
+        m = (lambda t, perm=perm: tuple(perm[i] for i in t))
+        terms.append((m(o6), m(row), m(col), None if ph is None else m(ph), coef, outers[which]))
+    vals = _recouple(ms, src, "cc", labels, el.J, terms, len(el.a)) * el.norm
+    if phase_ab:
+        vals = vals * phab(labels, el.J)
+    out = torch.zeros(layout.size, dtype=config.DTYPE, device=config.device)
+    out[el.pos] = vals
+    return out
+
+
+# f(p,q,r,s) of the inverse transformations, in terms of the positions of (p, q, r, s):
+_INV = ((0, 1, 2, 3), (0, 3), (2, 1), None)          # -sum_K {jp jq J; jr js K} x((p,s),(r,q))   (coef -1)
+_INV_QP = ((1, 0, 2, 3), (1, 3), (2, 0), None)       # inverse(x, J, q, p, r, s)
+_MODE1 = ((1, 0, 2, 3), (1, 3), (0, 2), (0, 2))      # -sum_K {jq jp J; jr js K} ph(p,r,K) x((q,s),(p,r))
+
+
+def _cc_blocks(fp, buf):
+    for ch, off, n, J in fp.channels:
+        yield ch, n, J, buf[off:off + 4 * n * n].view(2 * n, 2 * n)
+
+
+def _occ_cc(ms, fp, ch):
+    """Row weights A = n_x nbar_y, B = nbar_x n_y and column occupations n_x, n_y of the doubled CC kets."""
+    x, y = fp.cc_pairs[ch]
+    n = ms.occ
+    t = config.to_device
+    return t(n[x] * (1 - n[y])), t((1 - n[x]) * n[y]), t(n[x]), t(n[y])
+
+
+def _std_doubled_op(X):
+    """Unnormalized doubled blocks S X S^T of a scalar operator, in the _StdDoubled layout."""
+    ms = X.ms
+    dbl = _std_doubled(ms)
+    out = torch.zeros(dbl.size, dtype=config.DTYPE, device=config.device)
+    for ch, off, n, J in dbl.channels:
+        blk = X.two.get_block(ch, ch)
+        if blk is None:
+            continue
+        S = dbl.S[ch]
+        out[off:off + 4 * n * n] = (S @ blk @ S.T).reshape(-1)
+    return out
+
+
+def comm223_232_chi2b(Eta, Gamma, Z):
+    """Two-body part with two-body intermediates (all diagrams), scalar operators."""
+    ms = Z.ms
+    hE, hG = _sign(Eta), _sign(Gamma)
+    fp = _full_pandya(ms)
+    lay = Z.layout
+
+    # cross-coupled E, G and the products III = E N, V = G N, VI = G D, VI2 = hE D^T G
+    E = pandya_full(Eta, fp)
+    G = pandya_full(Gamma, fp)
+    III, V, VI, VI2 = (torch.zeros_like(E) for _ in range(4))
+    for (ch, n, J, Eb), (_, _, _, Gb) in zip(_cc_blocks(fp, E), _cc_blocks(fp, G)):
+        A, B, nx, ny = _occ_cc(ms, fp, ch)
+        N = Eb * (B[:, None] * nx[None, :] + A[:, None] * (1 - nx)[None, :])
+        D = Eb * (A[:, None] * ny[None, :] + B[:, None] * (1 - ny)[None, :])
+        off = fp.offset[ch]
+        sl = slice(off, off + 4 * n * n)
+        III[sl] = (Eb @ N).reshape(-1)
+        V[sl] = (Gb @ N).reshape(-1)
+        VI[sl] = (Gb @ D).reshape(-1)
+        VI2[sl] = (hE * (D.T @ Gb)).reshape(-1)
+
+    # Z += PIII G + G PIII^T - Eta PVI - PVI2 Eta  (PX: antisymmetrized inverse transforms of X)
+    PIII = _std_from_cc(ms, lay, III, _INV, -1.0)
+    PVI = _std_from_cc(ms, lay, VI, _INV, -1.0)
+    PVI2 = _std_from_cc(ms, lay, VI2, _INV, -1.0)
+    del VI, VI2
+    for ib, (chb, chk) in enumerate(lay.blocks):
+        sl = slice(lay.offsets[ib], lay.offsets[ib] + lay.shapes[ib][0] * lay.shapes[ib][1])
+        shape = lay.shapes[ib]
+        g, e = Gamma.two.block(ib), Eta.two.block(ib)
+        P3, P6, P62 = (x[sl].view(shape) for x in (PIII, PVI, PVI2))
+        Z.two.block(ib).add_(P3 @ g + g @ P3.T - e @ P6 - P62 @ e)
+    del PIII, PVI, PVI2
+
+    # RIII = -sum_K {ja jb J; jc jd K} ph(b,c,K) [III((b,c),(a,d)) + III((a,d),(b,c))]
+    # RV   = +sum_K {...} ph(b,c,K) [V((a,d),(b,c)) + hE hG V((b,c),(a,d))]
+    RIII = _cc_from(ms, III, "cc", [(_ALL, (1, 2), (0, 3), (1, 2), -1.0, None), (_ALL, (0, 3), (1, 2), (1, 2), -1.0, None)])
+    RV = _cc_from(ms, V, "cc", [(_ALL, (0, 3), (1, 2), (1, 2), 1.0, None), (_ALL, (1, 2), (0, 3), (1, 2), hE * hG, None)])
+    del III, V
+    F = torch.zeros_like(E)
+    for (ch, n, J, Eb), (_, _, _, Gb), (_, _, _, Rv), (_, _, _, R3) in zip(
+            _cc_blocks(fp, E), _cc_blocks(fp, G), _cc_blocks(fp, RV), _cc_blocks(fp, RIII)):
+        off = fp.offset[ch]
+        F[off:off + 4 * n * n] = (Eb @ Rv + Gb @ R3).reshape(-1)
+    del RV, RIII
+    Z.two.data += _std_from_cc(ms, lay, F, _MODE1, -1.0, phase_ab=True)
+
+    # standard-channel intermediates IV = EP (EP o C) + (EP (EP o D))^T,  VII = GP (EP o D) + hE (EP o D)^T GP
+    dbl = _std_doubled(ms)
+    EP, GP = _std_doubled_op(Eta), _std_doubled_op(Gamma)
+    IV, VII = torch.zeros_like(EP), torch.zeros_like(EP)
+    for ch, off, n, J in dbl.channels:
+        sl = slice(off, off + 4 * n * n)
+        ep, gp = EP[sl].view(2 * n, 2 * n), GP[sl].view(2 * n, 2 * n)
+        tbc = ms.channels[ch]
+        x = np.concatenate([tbc.p, tbc.q])
+        y = np.concatenate([tbc.q, tbc.p])
+        occ = ms.occ
+        P = config.to_device(occ[x] * occ[y])
+        Q = config.to_device((1 - occ[x]) * (1 - occ[y]))
+        nx, ny = config.to_device(occ[x]), config.to_device(occ[y])
+        C = ep * (Q[:, None] * nx[None, :] + P[:, None] * (1 - nx)[None, :])
+        D = ep * (Q[:, None] * ny[None, :] + P[:, None] * (1 - ny)[None, :])
+        IV[sl] = (ep @ C + (ep @ D).T).reshape(-1)
+        VII[sl] = (gp @ D + hE * (D.T @ gp)).reshape(-1)
+    del EP, GP
+    RIV = _cc_from(ms, IV, "std", [(_ALL, (0, 3), (2, 1), None, -1.0, None)])
+    RVII = _cc_from(ms, VII, "std", [(_ALL, (0, 3), (1, 2), (1, 2), 1.0, None)])
+    del IV, VII
+    F2, F3 = torch.zeros_like(E), torch.zeros_like(E)
+    for (ch, n, J, Eb), (_, _, _, Gb), (_, _, _, R4), (_, _, _, R7) in zip(
+            _cc_blocks(fp, E), _cc_blocks(fp, G), _cc_blocks(fp, RIV), _cc_blocks(fp, RVII)):
+        off = fp.offset[ch]
+        F2[off:off + 4 * n * n] = (R4 @ Gb).reshape(-1)
+        F3[off:off + 4 * n * n] = (R7 @ Eb).reshape(-1)
+    del RIV, RVII, E, G
+    Z.two.data += _std_from_cc(ms, lay, F2, _INV, -0.5)
+    Z.two.data += _std_from_cc(ms, lay, F3, _INV_QP, -0.5, phase_ab=True)
+
+
+# ----------------------------------------------------------------------------- drivers
+
+def _not_reduced(op):
+    if op.reduced:
+        return op.copy().make_not_reduced()
+    return op
+
+
+def _run(chi1b, chi2b, Eta, Gamma, Z):
+    if not (use_1b_intermediates or use_2b_intermediates):
+        return              # both topologies switched off: nothing to add (as imsrg++)
+    _check(Eta, Gamma, Z)
+    Eta, Gamma = _not_reduced(Eta), _not_reduced(Gamma)
+    z_was_reduced = Z.reduced
+    if z_was_reduced:
+        Z.make_not_reduced()
+    if use_1b_intermediates:
+        chi1b(Eta, Gamma, Z)
+    if use_2b_intermediates:
+        if chi2b is None:
+            raise NotImplementedError("Factorized double commutators with two-body intermediates are not ported yet; "
+                                      "set use_2b_intermediates = False")
+        chi2b(Eta, Gamma, Z)
+    if z_was_reduced:
+        Z.make_reduced()
+
+
+def comm223_231(Eta, Gamma, Z):
+    """Z_1b += [Eta, [Eta, Gamma]_3b]_1b (Commutator::FactorizedDoubleCommutator::comm223_231)."""
+    with config.profiler.time("comm223_231"):
+        _run(comm223_231_chi1b, comm223_231_chi2b, Eta, Gamma, Z)
+
+
+def comm223_232(Eta, Gamma, Z):
+    """Z_2b += [Eta, [Eta, Gamma]_3b]_2b (Commutator::FactorizedDoubleCommutator::comm223_232)."""
+    with config.profiler.time("comm223_232"):
+        _run(comm223_232_chi1b, comm223_232_chi2b, Eta, Gamma, Z)

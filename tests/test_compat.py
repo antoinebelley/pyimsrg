@@ -91,13 +91,16 @@ def test_compat_threebody_arithmetic():
 
 
 def test_compat_unsupported_switches():
-    compat.Commutator.FactorizedDoubleCommutator.SetUse_1b_Intermediates(False)
-    compat.Commutator.FactorizedDoubleCommutator.SetUse_2b_Intermediates(False)
-    compat.BCH.SetUseFactorizedCorrection(False)
-    for switch in (compat.Commutator.FactorizedDoubleCommutator.SetUse_1b_Intermediates,
-                   compat.BCH.SetUseFactorizedCorrection, compat.Commutator.SetUseIMSRG3):
-        with pytest.raises(NotImplementedError):
-            switch(True)
+    from pyimsrg.commutator import factorized
+    from pyimsrg.solver import bch
+    FD = compat.Commutator.FactorizedDoubleCommutator
+    FD.SetUse_1b_Intermediates(False)
+    FD.SetUse_2b_Intermediates(False)
+    assert not factorized.use_1b_intermediates and not factorized.use_2b_intermediates
+    compat.BCH.SetUseFactorizedCorrection(True)            # IMSRG(3f2) switches are available
+    assert bch.use_factorized_correction and bch.use_factorized_correction_bch_product
+    with pytest.raises(NotImplementedError):
+        compat.Commutator.SetUseIMSRG3(True)
     for cls in (compat.IMSRGSolverPV, compat.GeneratorPV):
         with pytest.raises(NotImplementedError):
             cls()

@@ -101,3 +101,16 @@ def in_tmpdir(tmp_path, monkeypatch):
     """Run the test inside a fresh temporary directory (the driver writes to ./output)."""
     monkeypatch.chdir(tmp_path)
     return tmp_path
+
+
+@pytest.fixture(autouse=True)
+def _restore_imsrg3f2_switches():
+    """The IMSRG(3f2) switches are module globals (as in imsrg++): put them back after every test."""
+    from pyimsrg.commutator import factorized
+    from pyimsrg.solver import bch
+    names = {factorized: ("use_1b_intermediates", "use_2b_intermediates", "use_goose_tank_only_1b"),
+             bch: ("use_factorized_correction", "use_factorized_correction_bch_product")}
+    saved = {(m, n): getattr(m, n) for m, ns in names.items() for n in ns}
+    yield
+    for (m, n), v in saved.items():
+        setattr(m, n, v)

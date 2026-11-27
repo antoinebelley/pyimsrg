@@ -116,3 +116,27 @@ def test_n14_emax4_nn3n_operators_snt(production_files, in_tmpdir, device):
     for opname in OPERATORS:
         name = base + OPERATOR_FILES[opname]
         compare_snt(in_tmpdir / "output" / name, GOLDEN / "n14_pshell_e4_3n" / name, rtol=1e-9, atol=1e-10)
+
+
+def _last_flow_row(directory):
+    """Step, s and E0 of the last row of the BCH_* flow file written in ``directory``/output."""
+    (flow,) = (directory / "output").glob("BCH_*")
+    rows = [line.split() for line in open(flow) if line.strip() and line.split()[0].isdigit()]
+    return [float(x) for x in rows[-1][:3]]     # imsrg++ appends a "memory / total" field
+
+
+@pytest.mark.slow
+def test_hunter_gatherer_cli_matches_imsrgpp(imsrgpp, me2j_emax2, tmp_path, device):
+    """hunter_gatherer=true: the flow table of imsrg++ and pyimsrg end at the same step and energy."""
+    import subprocess
+    args = [f"2bme={me2j_emax2}", *SMALL, "A=16", "reference=O16", "valence_space=O16",
+            "hunter_gatherer=true", "omega_norm_max=0.1"]
+    for d in ("cpp", "py"):
+        (tmp_path / d / "output").mkdir(parents=True)
+    r = subprocess.run([imsrgpp] + args, cwd=tmp_path / "cpp", capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, r.stderr[-2000:]
+    with _chdir(tmp_path / "py"):
+        run(Parameters(args + [f"device={device}", "verbose=false"]))
+    cpp_row, py_row = _last_flow_row(tmp_path / "cpp"), _last_flow_row(tmp_path / "py")
+    assert cpp_row[0] == py_row[0]                                   # same number of steps
+    assert py_row[2] == pytest.approx(cpp_row[2], abs=1e-8)          # E0

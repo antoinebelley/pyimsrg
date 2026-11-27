@@ -154,6 +154,7 @@ class IMSRGSolver:
         self.n_omega_written = 0
         self.max_omega_written = 500
         self.flowfile = ""
+        self.hunter_gatherer = False
         self.istep = 0
         self.t_start = time.time()
         self.Elast = H.zero
@@ -180,7 +181,10 @@ class IMSRGSolver:
         self.generator.set_type(gen)
         if self.omegas[-1].norm() > 1e-6:
             self.eta.erase()
-            self.new_omega()
+            if self.hunter_gatherer:
+                self.gather_omega()
+            else:
+                self.new_omega()
         if self.magnus_adaptive:
             self.ds = self.ds_0
 
@@ -203,6 +207,27 @@ class IMSRGSolver:
         else:
             self.omegas.append(self.eta.copy().erase())
 
+    def gather_omega(self):
+        """IMSRGSolver::GatherOmega (hunter-gatherer mode).
+
+        Only two Omegas are kept: the last one (the hunter) is updated by the flow; when its norm reaches
+        omega_norm_max it is gathered into the one before it, e^Omega_g = e^Omega_h e^Omega_g, the hunter is
+        cleared, and H(s) restarts from e^Omega_g H(0) e^-Omega_g.  The flow then needs few nested
+        commutators (small hunter) and operators are transformed with a single Omega.
+        """
+        log("gathering Omega. ")
+        if len(self.omegas) < 2:
+            self.omegas.append(self.omegas[-1].copy().erase())
+        log(f"Omega length = {len(self.omegas)}")
+        hunter = self.omegas[-1]
+        if hunter.norm() > 1e-12:
+            self.omegas[-2] = bch_product(hunter, self.omegas[-2])
+        hunter.erase()
+        H = self.H_0
+        for om in self.omegas[:-1]:
+            H = bch_transform(H, om)
+        self.H_saved = H
+
     def cleanup_scratch(self):
         if not self.scratch:
             return
@@ -220,6 +245,8 @@ class IMSRGSolver:
             self.solve_magnus_euler()
         else:
             raise NotImplementedError(f"IMSRGSolver method {self.method} is not implemented in pyimsrg")
+        if self.hunter_gatherer:
+            self.gather_omega()
 
     def solve_magnus_euler(self):
         self.istep = 0
@@ -240,7 +267,10 @@ class IMSRGSolver:
                 break
             norm_omega = self.omegas[-1].norm()
             if norm_omega > self.omega_norm_max:
-                self.new_omega()
+                if self.hunter_gatherer:
+                    self.gather_omega()
+                else:
+                    self.new_omega()
                 norm_omega = 0.0
             if self.magnus_adaptive:
                 self.ds = min(self.norm_domega / norm_eta, self.norm_domega / norm_eta / (norm_omega + 1.0e-9),
@@ -274,6 +304,24 @@ class IMSRGSolver:
         for om in self.omegas:
             out = bch_transform(out, om)
         return out
+
+    def calculate_perturbative_triples(self):
+        """IMSRGSolver::CalculatePerturbativeTriples: E_T from W = [Omega, Htilde]_3b (solver/triples.py).
+
+        Omega is the BCH product of the Omegas kept in memory (as imsrg++), Htilde = e^Omega H(0) e^-Omega with
+        1/(i+1)! in place of 1/i!, and the denominators use the one-body part of H(s); E3max = 3 emax.
+        """
+        from . import bch as _bch
+        from .triples import perturbative_triples
+        omega = self.omegas[0]
+        for om in self.omegas[1:]:
+            omega = bch_product(omega, om)
+        _bch.bch_skip_ieq1 = True
+        try:
+            Htilde = self.transform(self.H_0)
+        finally:
+            _bch.bch_skip_ieq1 = False
+        return perturbative_triples(omega, Htilde, self.H_s.one)
 
     # ------------------------------------------------------------ output
     def write_flow_status_header(self):

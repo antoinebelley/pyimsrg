@@ -42,7 +42,8 @@ C++ code (Python bindings `pyIMSRG` or the `imsrg++` binary) in `tests/`, to ~1e
 | per-element 6j / channel / phase lookups (`AngMom` cache, `GetTBME`) | `commutator/tables.py`: `DeviceTables` (dense 6j, ket/channel/phase tables), `LayoutTables`, `scalar_tbme_gather` | 6j entries < 1e-8 set to zero as in imsrg++ |
 | `CommutatorScalarTensor` and `comm111st`, `comm121st`, `comm122st`, `comm222_pp_hh_221st`, `comm222_phst` (`Commutator/TensorCommutators.cc`), `DoTensorPandyaTransformation`, `AddInverseTensorPandyaTransformation` | `commutator/tensor.py`: `commutator_scalar_tensor`, `commutator_scalar_scalar_general` | verified against the C++ term functions (~1e-14) and the E2/Fermi/GT `.snt` goldens |
 | tensor normal ordering (reduced branch of `DoNormalOrdering2`) | `tensor_kernels.py`: `reduced_no_contraction` | verified (~1e-14); see conventions.md for the anti-hermitian diagonal |
-| IMSRG(3) (`IMSRG3Commutators.cc`, `Commutator232.cc`), `FactorizedDoubleCommutator.cc`, `DaggerCommutators.cc` | not ported | rejected by `_check_supported` |
+| `FactorizedDoubleCommutator.cc`: `comm223_231`, `comm223_232`, `comm223_231_chi1b`, `comm223_232_chi1b`, `comm223_231_chi2b`, `comm223_232_chi2b`, `SetUse_1b/2b_Intermediates`, `SetUse_GooseTank_only_1b` | `commutator/factorized.py`: same names, module switches | verified per topology (random operators, 4 model spaces, ~1e-16 relative); chi1b with channel products, `Contraction12` and `Lifted1b`; chi2b with full cross-coupled matrices (`FullPandya`, `pandya_full`) and one recoupling engine (`_recouple`); `comm223_232_chi2b` follows the compact formulation of the reference (its isospin-changing branch), which equals the long scalar code; scalar operators only |
+| IMSRG(3) (`IMSRG3Commutators.cc`, `Commutator232.cc`), `DaggerCommutators.cc` | not ported | rejected by `_check_supported` |
 
 Shared building blocks without a single C++ counterpart: `kernels.py` (`Contraction12`: the
 `sum_ab M_ab sum_J (2J+1)/(2j_i+1) Y^J(ia,jb)` contraction used by `comm121ss`, normal ordering and the
@@ -57,8 +58,11 @@ HF monopole; `tbme_flat_index`; `block_id_table`; `diag_ket_entries`).
 | `Generator::UpdateGeneral` (numerators of H, denominators of H_denom) | `Generator.update(H, eta, H_denom=...)` | used by VS-MBPT |
 | the VS-MBPT.py script for the pyIMSRG bindings (`approx = imsrg2`) | `solver/mbpt.py`: `VSMBPT.solve`, `VSMBPT.transform`; `scripts/vs_mbpt.py` | verified against the script on the imsrg++ bindings (H and Rp2, orders 1-4); commutators with the same Omega summed first (bilinearity); imsrg3f2 pieces not ported |
 | `BCH.cc`: `BCH::Standard_BCH_Transform`, `BCH::BCH_Product` | `solver/bch.py`: `bch_transform`, `bch_product` | verified; same thresholds and Bernoulli series |
+| `BCH::SetUseFactorizedCorrection`, `use_factorized_correction(_BCH_Product)` | `bch.set_use_factorized_correction`, `use_factorized_correction(_bch_product)` | IMSRG(3f2) flow verified end to end (hunter-gatherer, 1b intermediates) |
+| `IMSRGSolver::GatherOmega`, `SetHunterGatherer` | `IMSRGSolver.gather_omega`, `hunter_gatherer` | verified (flow table vs imsrg++ with `hunter_gatherer=true`) |
+| `IMSRGSolver::CalculatePerturbativeTriples`, `BCH::SetBCHSkipiEq1`, `Commutator::comm223ss` with `perturbative_triples` | `IMSRGSolver.calculate_perturbative_triples`, `bch.bch_skip_ieq1`, `solver/triples.py`: `perturbative_triples`, `three_body_states` | verified (random operators with fractional occupations, after the IMSRG(3f2) flow, command line); three-body kets with the conventions of `ModelSpace::Setup3bKets` / `ThreeBodyChannel`; the `dE3max` and `OccNat3Cut` cuts are at their (inactive) defaults |
 | `IMSRGSolver.cc`: `Solve`, `Solve_magnus_euler`, `NewOmega`, `Transform`, `WriteFlowStatus(Header)`, `CleanupScratch` | `solver/magnus.py`: `IMSRGSolver.solve`, `solve_magnus_euler`, `new_omega`, `transform`, `write_flow_status(_header)`, `cleanup_scratch` | verified end to end (flow tables and `.snt` files); `scratch` Omegas as `.npz` |
-| `IMSRGSolver::Solve_flow_euler`, `Solve_flow_RK4`, `Solve_ode_adaptive`, `Solve_ode_magnus`, `Solve_magnus_backoff`, `Solve_magnus_modified_euler`, `Transform_Partial`, `CalculatePerturbativeTriples` | not ported | `method=flow/brueckner/...` rejected |
+| `IMSRGSolver::Solve_flow_euler`, `Solve_flow_RK4`, `Solve_ode_adaptive`, `Solve_ode_magnus`, `Solve_magnus_backoff`, `Solve_magnus_modified_euler`, `Transform_Partial` | not ported | `method=flow/brueckner/...` rejected |
 
 ## Hartree-Fock and three-body forces
 

@@ -24,7 +24,7 @@ from .physconst import DARWIN_FOLDY, NEUTRON_RCH2, PROTON_RCH2
 from .solver.magnus import IMSRGSolver, mp2_energy
 
 UNSUPPORTED_FLAGS = ["IMSRG3", "imsrg3_n7", "imsrg3_mp4", "imsrg3_at_end", "use_brueckner_bch", "goose_tank",
-                     "hunter_gatherer", "perturbative_triples", "only_2b_omega", "relativistic_correction"]
+                     "only_2b_omega", "relativistic_correction"]
 
 
 def _check_supported(p):
@@ -218,6 +218,7 @@ def run(params=None, **kwargs):
     solver.method = method
     solver.set_denominator_partitioning(p.s["denominator_partitioning"])
     solver.eta_criterion = p.d["eta_criterion"]
+    solver.hunter_gatherer = p.flag("hunter_gatherer")
     smax = p.d["smax"]
     solver.smax = smax
     solver.set_flowfile(p.s["flowfile"])
@@ -240,6 +241,10 @@ def run(params=None, **kwargs):
         solver.set_ds(ds_0)
         solver.set_dsmax(dsmax)
     solver.solve()
+    dE_triples = None
+    if p.flag("perturbative_triples") and method == "magnus":
+        dE_triples = solver.calculate_perturbative_triples()
+        log(f"Perturbative triples:  {dE_triples:16.8f} -> {solver.H_s.zero + dE_triples:.8f}")
 
     reference = p.s["reference"]
     valence_space = p.s["custom_valence_space"] or p.s["valence_space"]
@@ -271,6 +276,8 @@ def run(params=None, **kwargs):
 
     intfile = p.s["intfile"]
     results = {"E0": solver.H_s.zero, "EHF": hf.EHF}
+    if dE_triples is not None:
+        results["E_triples"] = dE_triples
     if len(ms.valence) > 0:
         log(f"Writing files: {intfile}")
         if p.s["valence_file_format"] == "tokyo":

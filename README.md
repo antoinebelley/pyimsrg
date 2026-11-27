@@ -188,9 +188,25 @@ from pyimsrg.compat import *        # instead of: from pyIMSRG import *
 
 and selects the device with `PYIMSRG_DEVICE=cuda`.  The `run`/`run_combine_delta` flows of
 imsrg_toolkit (`imsrg.py`) reproduce imsrg++ to ~1e-12 (energies, MP2, MP3, `.snt` files;
-`tests/test_compat.py`).  imsrg3f2 (factorized double commutators, hunter-gatherer, perturbative
-triples) and the parity-violating solvers (`IMSRGSolverPV`, `GeneratorPV`) are not available and raise
-`NotImplementedError`; switching the factorized commutators off (`SetUse_1b_Intermediates(False)`) is accepted.
+`tests/test_compat.py`).  The parity-violating solvers (`IMSRGSolverPV`, `GeneratorPV`) and IMSRG(3)
+are not available and raise `NotImplementedError`.
+
+### IMSRG(3f2)
+
+The IMSRG(3f2) flow of the imsrg_3f2.py scripts runs as in imsrg++: `IMSRGSolver.SetHunterGatherer(True)`
+(also `hunter_gatherer=true` on the command line), `BCH.SetUseFactorizedCorrection(True)` and
+`Commutator.FactorizedDoubleCommutator.SetUse_1b_Intermediates` / `SetUse_2b_Intermediates`.  The
+factorized double commutators [Eta,[Eta,Gamma]_3b]_{1b,2b} (`pyimsrg/commutator/factorized.py`) have both
+topologies; the two-body-intermediate part of the two-body output uses the compact formulation of the
+imsrg++ reference (identical to its long scalar code), written as channel products and vectorized
+recouplings.  The perturbative triples (`IMSRGSolver.CalculatePerturbativeTriples()`, also
+`perturbative_triples=true` on the command line, and `Commutator.comm223ss` with
+`SetPerturbativeTriples(True)` as in VS-MBPT.py) are in `pyimsrg/solver/triples.py`: the induced three-body
+elements between occupied and unoccupied three-body states are built channel by channel and never stored.
+Each topology, the flow, the final transformation and the triples reproduce the imsrg++ bindings to
+~1e-12 or better (`tests/test_factorized.py`, `tests/test_triples.py`), and VS-MBPT.py with
+`approx = 'imsrg3f2'` gives the same .snt files.  Scalar operators only (as in imsrg++).  On a CPU the
+two-body-intermediate commutators and the triples are 4-5x slower than imsrg++ on the same number of threads.
 
 ### Valence-space MBPT (VS-MBPT.py)
 
@@ -217,8 +233,8 @@ next orders are formed as soon as their terms exist, so about a dozen two-body o
 
 `scripts/vs_mbpt.py` runs the whole calculation (interaction, HF, VS-MBPT, `.snt` files with the names of
 VS-MBPT.py) and with `--imsrg` the VS-IMSRG(2) of imsrg_toolkit from the same HF Hamiltonian, for comparison.
-The script itself also runs unchanged with `from pyimsrg.compat import *` (approx `imsrg2`; the imsrg3f2
-corrections raise `NotImplementedError`).  Both reproduce the imsrg++ bindings to ~1e-13 for H and Rp2 at
+The script itself also runs unchanged with `from pyimsrg.compat import *` (approx `imsrg2`; with `imsrg3f2`
+the factorized double commutators run, the perturbative triples raise `NotImplementedError`).  Both reproduce the imsrg++ bindings to ~1e-13 for H and Rp2 at
 every order (`tests/test_mbpt.py`, and Ca48 in the 0hw-shell with the EM1.8/2.0 NN+3N interaction at emax 4).
 
 ## What is supported
@@ -244,7 +260,7 @@ Not supported (the run stops with `NotImplementedError` instead of silently doin
 see `driver._check_supported`):
 
 * the flags `IMSRG3`, `imsrg3_n7`, `imsrg3_mp4`, `imsrg3_at_end`, `use_brueckner_bch`, `goose_tank`,
-  `hunter_gatherer`, `perturbative_triples`, `only_2b_omega`, `relativistic_correction`
+  `only_2b_omega`, `relativistic_correction`
   (`driver.UNSUPPORTED_FLAGS`),
 * `method` other than `magnus` / `NSmagnus` / `HF` (`flow`, `brueckner`, `MP3`, ...),
 * `fmt2` other than `me2j` (navratil, oslo, ...), `3bme_type` other than `no2b` (full `.me3j`, mono, ...),

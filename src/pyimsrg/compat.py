@@ -11,9 +11,10 @@ The classes keep the C++ names and methods: ModelSpace, Operator (with ``ThreeBo
 IMSRGProfiler, plus OperatorFromString, Trel_Op and the Commutator and BCH namespaces.  Arithmetic follows imsrg++,
 including the three-body part (``H *= c``, ``H += H2``), except that 16-bit three-body storage is
 promoted to 32 bits when scaled or added; set ``ThreeBodyNO2B.round_half_arithmetic = True`` to
-round like imsrg++ (see io/no2b.py).  Features pyimsrg does not have (IMSRG(3), factorized double
-commutators, hunter-gatherer, perturbative triples, the parity-violating solvers) raise
-NotImplementedError instead of silently doing something else.
+round like imsrg++ (see io/no2b.py).  IMSRG(3f2): the hunter-gatherer mode, the factorized BCH correction,
+the factorized double commutators and the perturbative triples are available.  Features pyimsrg does not
+have (IMSRG(3) with three-body storage, the parity-violating solvers) raise NotImplementedError instead of
+silently doing something else.
 """
 import weakref
 from types import SimpleNamespace
@@ -31,6 +32,8 @@ from .normal_ordering import (do_normal_ordering, do_normal_ordering_core, renor
                               undo_normal_ordering_core)
 from .observables.basic import trel_op
 from .observables.registry import operator_from_string
+from .commutator import factorized as _factorized
+from .solver import bch as _bch
 from .solver.bch import bch_product, bch_transform
 from .solver.generator import Generator as _Generator
 from .solver.magnus import IMSRGSolver as _IMSRGSolver
@@ -573,7 +576,8 @@ class IMSRGSolver:
     def SetFlowFile(self, filename):
         self.solver.set_flowfile(filename)
 
-    SetHunterGatherer = staticmethod(_only_false("The hunter-gatherer mode (imsrg3f2)"))
+    def SetHunterGatherer(self, tf):
+        self.solver.hunter_gatherer = bool(tf)
 
     def Solve(self):
         self.solver.solve()
@@ -588,7 +592,7 @@ class IMSRGSolver:
         self._cleanup()
 
     def CalculatePerturbativeTriples(self):
-        _not_available("CalculatePerturbativeTriples")
+        return self.solver.calculate_perturbative_triples()
 
 
 class Generator:
@@ -659,6 +663,26 @@ class GeneratorPV:
 
 
 # ---------------------------------------------------------------------------------- namespaces
+def _switch(module, name):
+    """Setter of a module-level switch (the imsrg++ namespace functions SetUse...)."""
+    def setter(tf):
+        setattr(module, name, bool(tf))
+    return setter
+
+
+_triples_switch = SimpleNamespace(perturbative_triples=False)
+
+
+def _comm223ss(X, Y, Z):
+    """Commutator::comm223ss: only its perturbative-triples mode (Z.ZeroBody = E_T, denominators from Z.OneBody,
+    E3max of the model space), which never stores the three-body operator."""
+    if not _triples_switch.perturbative_triples:
+        _not_available("comm223ss with three-body storage (IMSRG(3)); only SetPerturbativeTriples(True) is available")
+    from .solver.triples import perturbative_triples
+    ms = X.op.ms
+    Z.op.zero = perturbative_triples(X.op, Y.op, Z.op.one, e3max=ms.e3max)
+
+
 def _raises(feature):
     def f(*args, **kwargs):
         _not_available(feature)
@@ -669,18 +693,22 @@ Commutator = SimpleNamespace(
     Commutator=lambda X, Y: Operator.wrap(_commutator(X.op, Y.op)),
     SetUseIMSRG3=_only_false("IMSRG(3)"),
     SetUseIMSRG3N7=_only_false("IMSRG(3n7)"),
-    SetPerturbativeTriples=_only_false("Perturbative triples"),
-    comm223ss=_raises("comm223ss (three-body intermediates)"),
+    SetPerturbativeTriples=_switch(_triples_switch, "perturbative_triples"),
+    comm223ss=lambda X, Y, Z: _comm223ss(X, Y, Z),
     FactorizedDoubleCommutator=SimpleNamespace(
-        SetUse_1b_Intermediates=_only_false("Factorized double commutators (imsrg3f2)"),
-        SetUse_2b_Intermediates=_only_false("Factorized double commutators (imsrg3f2)"),
-        comm223_231=_raises("Factorized double commutators (imsrg3f2)"),
-        comm223_232=_raises("Factorized double commutators (imsrg3f2)"),
+        SetUse_1b_Intermediates=_switch(_factorized, "use_1b_intermediates"),
+        SetUse_2b_Intermediates=_switch(_factorized, "use_2b_intermediates"),
+        SetUse_GooseTank_only_1b=_switch(_factorized, "use_goose_tank_only_1b"),
+        comm223_231=lambda Eta, Gamma, Z: _factorized.comm223_231(Eta.op, Gamma.op, Z.op),
+        comm223_232=lambda Eta, Gamma, Z: _factorized.comm223_232(Eta.op, Gamma.op, Z.op),
+        comm223_231_chi1b=lambda Eta, Gamma, Z: _factorized.comm223_231_chi1b(Eta.op, Gamma.op, Z.op),
+        comm223_232_chi1b=lambda Eta, Gamma, Z: _factorized.comm223_232_chi1b(Eta.op, Gamma.op, Z.op),
     ),
 )
 
 BCH = SimpleNamespace(
     BCH_Transform=lambda op, omega: Operator.wrap(bch_transform(op.op, omega.op)),
     BCH_Product=lambda X, Y: Operator.wrap(bch_product(X.op, Y.op)),
-    SetUseFactorizedCorrection=_only_false("The factorized BCH correction (imsrg3f2)"),
+    SetUseFactorizedCorrection=_bch.set_use_factorized_correction,
+    SetUseFactorizedCorrectionBCH_product=_switch(_bch, "use_factorized_correction_bch_product"),
 )

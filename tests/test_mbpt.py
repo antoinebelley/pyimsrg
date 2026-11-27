@@ -207,20 +207,30 @@ def test_commutator_with_one_body_operator(me2j_emax2, monkeypatch):
 
 
 def test_compat_vs_mbpt_names():
-    """The names VS-MBPT.py uses besides those of the IMSRG flow; the imsrg3f2 pieces raise."""
+    """The names VS-MBPT.py uses besides those of the IMSRG flow (imsrg3f2 included; IMSRG(3) raises)."""
     ms = compat.ModelSpace(2, "O22", "0hw-shell")
     ms.SetEmax3Body(2)
     assert ms.GetEmax3Body() == 2
     compat.Commutator.SetUseIMSRG3N7(False)
-    compat.Commutator.SetPerturbativeTriples(False)
-    for f in (compat.Commutator.SetUseIMSRG3N7, compat.Commutator.SetPerturbativeTriples):
-        with pytest.raises(NotImplementedError):
-            f(True)
+    with pytest.raises(NotImplementedError):
+        compat.Commutator.SetUseIMSRG3N7(True)
     X = compat.Operator(ms)
-    for f in (compat.Commutator.comm223ss, compat.Commutator.FactorizedDoubleCommutator.comm223_231,
+    compat.Commutator.SetPerturbativeTriples(False)
+    with pytest.raises(NotImplementedError):          # comm223ss with three-body storage is IMSRG(3)
+        compat.Commutator.comm223ss(X, X, X)
+    W = compat.Operator(ms)
+    W.ZeroBody = 1.0
+    compat.Commutator.SetPerturbativeTriples(True)
+    try:
+        compat.Commutator.comm223ss(X, X, W)          # perturbative triples: E_T in the zero-body part
+    finally:
+        compat.Commutator.SetPerturbativeTriples(False)
+    assert W.ZeroBody == 0.0
+    Z = compat.Operator(ms)
+    for f in (compat.Commutator.FactorizedDoubleCommutator.comm223_231,
               compat.Commutator.FactorizedDoubleCommutator.comm223_232):
-        with pytest.raises(NotImplementedError):
-            f(X, X, X)
+        f(X, X, Z)                                    # the factorized commutators of imsrg3f2 are available
+    assert Z.Norm() == 0.0
     prof = compat.IMSRGProfiler()
     prof.PrintAll()
     assert prof.GetCounter("N_Commutators") >= 0

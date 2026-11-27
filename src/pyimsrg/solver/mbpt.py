@@ -24,8 +24,8 @@ side has no two-body part); an operator needs 11 instead of 15.  The sums needed
 formed in place as soon as their terms exist and the terms are freed, so that about a dozen two-body
 operators are alive at once (3.7 GiB each at emax 14).  The results are those of the script to round-off.
 
-The imsrg3f2 corrections of the script (factorized double commutators, perturbative triples) are not
-available, as in the rest of pyimsrg.
+The imsrg3f2 corrections of the script are not included here; through pyimsrg.compat the script's factorized
+double commutators run (commutator/factorized.py), the perturbative triples are not available.
 """
 import time
 
