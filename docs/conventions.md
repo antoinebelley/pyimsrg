@@ -166,3 +166,8 @@ only where the C++ result is wrong and no production run depends on it:
 * **`DGTRLocal` at emax >= 8.**  The centre-of-mass factor is an alternating sum of Talmi
   coefficients with severe cancellation.  pyimsrg sums it exactly; imsrg++ loses up to 1e-4 relative
   accuracy at `2N+Lambda = 24` (see the `observables/m0nu.py` docstring).
+* **Two-body count in scalar operator `.snt` files** (`WriteTokyo` with mode `op`).  imsrg++ counts the
+  two-body elements above the 1e-7 x norm threshold before averaging each pn element with its isospin
+  partner, then writes the averaged elements that pass the threshold, so the count in the header can be
+  larger than the number of lines that follow (Ca48 fp-shell Rp2 at emax 10: 518 announced, 516
+  written).  pyimsrg writes the number of lines it writes.  The elements are the same.
