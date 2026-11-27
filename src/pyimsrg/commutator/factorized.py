@@ -21,9 +21,9 @@ import torch
 
 from .. import config
 from ..kernels import get_contraction12
-from .pandya import CHUNK, SQRT2, _sixj_base
+from .pandya import SQRT2, _sixj_base
 from .scalar import _lifted
-from .tables import expand, gather, get_layout_tables, get_tables, weighted_chunks
+from .tables import expand, gather, get_layout_tables, get_tables
 
 # switches of imsrg++ (Commutator::FactorizedDoubleCommutator), same defaults
 use_1b_intermediates = True
@@ -124,49 +124,47 @@ def comm223_231_chi1b(Eta, Gamma, Z):
 # ----------------------------------------------------------------------------- full Pandya transforms
 
 class FullPandya:
-    """Element lists of the full cross-coupled matrices of a scalar operator, for every CC channel:
+    """Layout of the full cross-coupled matrices of a scalar operator, for every CC channel:
 
         Xbar^Jcc[(a,b),(c,d)] = - sum_J (2J+1) {ja jb Jcc; jc jd J} X^J(ad, cb)       (X unnormalized)
 
     as 2n x 2n matrices (n kets (p,q) of the channel, then the same kets as (q,p)); the second-half rows and
     columns of p == q kets are zero, as in imsrg++ (so sums over the doubled index count each ordering once).
+    The element lists are generated channel by channel (``element_chunks``), never stored for all channels.
     """
 
     def __init__(self, ms):
-        a_l, b_l, c_l, d_l, J_l, pos_l = [], [], [], [], [], []
         self.channels = []          # (ch, offset, n, J)
         self.offset = {}
+        self.cc_pairs = {}          # doubled kets (x, y) of each channel
+        self.valid = {}             # rows/columns that are not the second-half copy of a p == q ket
         off = 0
         for ch in ms.sorted_cc_channels:
             tbc = ms.cc_channels[ch]
             n = tbc.nkets
             if n == 0:
                 continue
-            P = np.concatenate([tbc.p, tbc.q])
-            Q = np.concatenate([tbc.q, tbc.p])
-            ok = np.concatenate([np.ones(n, dtype=bool), tbc.p != tbc.q])
-            r, k = np.meshgrid(np.arange(2 * n), np.arange(2 * n), indexing="ij")
-            keep = ok[r] & ok[k]
-            a_l.append(P[r][keep]); b_l.append(Q[r][keep]); c_l.append(P[k][keep]); d_l.append(Q[k][keep])
-            J_l.append(np.full(int(keep.sum()), tbc.J))
-            pos_l.append(off + (r * 2 * n + k)[keep])
+            self.cc_pairs[ch] = (np.concatenate([tbc.p, tbc.q]), np.concatenate([tbc.q, tbc.p]))
+            self.valid[ch] = np.flatnonzero(np.concatenate([np.ones(n, dtype=bool), tbc.p != tbc.q]))
             self.channels.append((ch, off, n, tbc.J))
             self.offset[ch] = off
             off += 4 * n * n
         self.size = off
-        cat = (lambda xs: np.concatenate(xs) if xs else np.zeros(0, dtype=np.int64))
-        a, b, c, d = cat(a_l), cat(b_l), cat(c_l), cat(d_l)
-        dev = config.device
-        self.a, self.b, self.c, self.d = (torch.as_tensor(x.astype(np.int64), device=dev) for x in (a, b, c, d))
-        self.Jcc = torch.as_tensor(cat(J_l).astype(np.int64), device=dev)
-        self.pos = torch.as_tensor(cat(pos_l).astype(np.int64), device=dev)
-        j2 = ms.j2
-        nJ = (np.minimum(j2[a] + j2[d], j2[c] + j2[b]) - np.maximum(abs(j2[a] - j2[d]), abs(j2[c] - j2[b]))) // 2 + 1
-        self.chunks = weighted_chunks(np.maximum(nJ, 0), CHUNK)
-        # occupation weights over the doubled kets: A = n_x nbar_y, B = nbar_x n_y for (x, y)
-        self.cc_pairs = {ch: (np.concatenate([ms.cc_channels[ch].p, ms.cc_channels[ch].q]),
-                              np.concatenate([ms.cc_channels[ch].q, ms.cc_channels[ch].p]))
-                         for ch, _, _, _ in self.channels}
+
+    def element_chunks(self, max_elements=1 << 18):
+        """(a, b, c, d, J, pos) device tensors of the matrix elements (a,b),(c,d), channel by channel."""
+        ti = config.to_index
+        for ch, off, n, J in self.channels:
+            x, y = self.cc_pairs[ch]
+            idx = self.valid[ch]
+            X, Y, I = ti(x), ti(y), ti(idx)
+            per = max(1, max_elements // len(idx))
+            for r0 in range(0, len(idx), per):
+                rows = I[r0:r0 + per]
+                R = rows.repeat_interleave(len(idx))
+                K = I.repeat(len(rows))
+                yield (gather(X, R), gather(Y, R), gather(X, K), gather(Y, K),
+                       torch.full_like(R, J), off + R * (2 * n) + K)
 
 
 def _full_pandya(ms):
@@ -186,8 +184,7 @@ def pandya_full(X, fp):
     bid = torch.diagonal(lt.bid).contiguous()
     xd = X.two.data
     out = torch.zeros(fp.size, dtype=config.DTYPE, device=config.device)
-    for s, e in fp.chunks:
-        a, b, c, d = fp.a[s:e], fp.b[s:e], fp.c[s:e], fp.d[s:e]
+    for a, b, c, d, Jcc, pos in fp.element_chunks():
         ja, jb, jc, jd = tab.j2[a], tab.j2[b], tab.j2[c], tab.j2[d]
         Jmin = torch.maximum(torch.abs(ja - jd), torch.abs(jc - jb)) // 2
         Jmax = torch.minimum(ja + jd, jc + jb) // 2
@@ -200,11 +197,11 @@ def pandya_full(X, fp):
         ok &= blk >= 0
         blk = torch.where(ok, blk, 0)
         flat = torch.where(ok, gather(lt.offsets, blk) + lb * gather(lt.ncols, blk) + lk, 0)
-        s6 = gather(_sixj_base(tab, tab.jidx[a], tab.jidx[b], fp.Jcc[s:e], tab.jidx[c], tab.jidx[d]), ei)
+        s6 = gather(_sixj_base(tab, tab.jidx[a], tab.jidx[b], Jcc, tab.jidx[c], tab.jidx[d]), ei)
         w = torch.where(ok, -gather(six, s6 + J) * gather(pphase, ad) * gather(pphase, cb), 0.0)
-        xs = torch.zeros(e - s, dtype=config.DTYPE, device=config.device).index_add_(0, ei, w * gather(xd, flat))
+        xs = torch.zeros(len(a), dtype=config.DTYPE, device=config.device).index_add_(0, ei, w * gather(xd, flat))
         norm = torch.where(a == d, SQRT2, 1.0) * torch.where(c == b, SQRT2, 1.0)
-        out[fp.pos[s:e]] = xs * norm
+        out[pos] = xs * norm
     return out
 
 
@@ -404,28 +401,24 @@ def _cc_offsets(ms, fp):
     return ms.cache["cc_dbl_off"]
 
 
-class _StdElements:
-    """All elements (rows and columns p <= q) of the blocks of the scalar layout, with orbits and J."""
-
-    def __init__(self, layout):
-        ms = layout.ms
-        A, B, C, D, J, pos = [], [], [], [], [], []
-        for ib, (chb, chk) in enumerate(layout.blocks):
-            tbc = ms.channels[chb]
-            n = tbc.nkets
-            r, k = np.meshgrid(np.arange(n), np.arange(n), indexing="ij")
-            A.append(tbc.p[r].ravel()); B.append(tbc.q[r].ravel()); C.append(tbc.p[k].ravel()); D.append(tbc.q[k].ravel())
-            J.append(np.full(n * n, tbc.J)); pos.append(layout.offsets[ib] + (r * n + k).ravel())
-        cat = (lambda xs: np.concatenate(xs).astype(np.int64) if xs else np.zeros(0, dtype=np.int64))
-        self.a, self.b, self.c, self.d, self.J, self.pos = (config.to_index(cat(x)) for x in (A, B, C, D, J, pos))
-        self.norm = 1.0 / torch.sqrt((1.0 + (self.a == self.b).to(config.DTYPE)) * (1.0 + (self.c == self.d).to(config.DTYPE)))
-
-
-def _std_elements(layout):
-    key = ("std_elements", layout.rank_J, layout.rank_T, layout.parity)
-    if key not in layout.ms.cache:
-        layout.ms.cache[key] = _StdElements(layout)
-    return layout.ms.cache[key]
+def _std_element_chunks(layout, max_elements=1 << 18):
+    """(a, b, c, d, J, pos, norm) device tensors of all elements (kets p <= q) of the blocks of the scalar
+    ``layout``, block by block; norm = 1/sqrt((1+d_ab)(1+d_cd))."""
+    ms = layout.ms
+    ti = config.to_index
+    for ib, (chb, chk) in enumerate(layout.blocks):
+        tbc = ms.channels[chb]
+        n = tbc.nkets
+        P, Q = ti(tbc.p), ti(tbc.q)
+        cols = torch.arange(n, device=config.device)
+        per = max(1, max_elements // n)
+        for r0 in range(0, n, per):
+            rows = torch.arange(r0, min(r0 + per, n), device=config.device)
+            R = rows.repeat_interleave(n)
+            K = cols.repeat(len(rows))
+            a, b, c, d = gather(P, R), gather(Q, R), gather(P, K), gather(Q, K)
+            norm = 1.0 / torch.sqrt((1.0 + (a == b).to(config.DTYPE)) * (1.0 + (c == d).to(config.DTYPE)))
+            yield a, b, c, d, torch.full_like(R, tbc.J), layout.offsets[ib] + R * n + K, norm
 
 
 ECHUNK = 1 << 17
@@ -492,17 +485,12 @@ def _recouple(ms, src, kind, labels, J, terms, n_out):
     return out
 
 
-def _cc_labels(fp):
-    return (fp.a, fp.b, fp.c, fp.d), fp.Jcc
-
-
 def _cc_from(ms, src, kind, terms):
     """A CC buffer (FullPandya layout) from recouplings of ``src``."""
     fp = _full_pandya(ms)
-    labels, J = _cc_labels(fp)
-    vals = _recouple(ms, src, kind, labels, J, terms, len(fp.a))
     out = torch.zeros(fp.size, dtype=config.DTYPE, device=config.device)
-    out[fp.pos] = vals
+    for a, b, c, d, J, pos in fp.element_chunks():
+        out[pos] = _recouple(ms, src, kind, (a, b, c, d), J, terms, len(a))
     return out
 
 
@@ -513,8 +501,6 @@ def _std_from_cc(ms, layout, src, f, coef, phase_ab=False):
     """Standard-layout flat buffer: coef * [ph_ab(J)] * anti(J, a,b,c,d, f) / sqrt((1+d_ab)(1+d_cd)),
     f = (o6, row, col, ph) applied to the CC buffer src, for every element of the scalar ``layout``."""
     tab = get_tables(ms)
-    el = _std_elements(layout)
-    labels = (el.a, el.b, el.c, el.d)
 
     def phab(lab, J):
         return torch.where(((tab.j2[lab[0]] + tab.j2[lab[1]]) // 2 - J) % 2 == 0, 1.0, -1.0)
@@ -529,11 +515,13 @@ def _std_from_cc(ms, layout, src, f, coef, phase_ab=False):
     for perm, which in [((0, 1, 2, 3), None), ((1, 0, 2, 3), "ab"), ((0, 1, 3, 2), "cd"), ((1, 0, 3, 2), "abcd")]:
         m = (lambda t, perm=perm: tuple(perm[i] for i in t))
         terms.append((m(o6), m(row), m(col), None if ph is None else m(ph), coef, outers[which]))
-    vals = _recouple(ms, src, "cc", labels, el.J, terms, len(el.a)) * el.norm
-    if phase_ab:
-        vals = vals * phab(labels, el.J)
     out = torch.zeros(layout.size, dtype=config.DTYPE, device=config.device)
-    out[el.pos] = vals
+    for a, b, c, d, J, pos, norm in _std_element_chunks(layout):
+        labels = (a, b, c, d)
+        vals = _recouple(ms, src, "cc", labels, J, terms, len(a)) * norm
+        if phase_ab:
+            vals = vals * phab(labels, J)
+        out[pos] = vals
     return out
 
 
