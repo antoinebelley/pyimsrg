@@ -194,3 +194,41 @@ cd pyimsrg && pytest --device cuda    # tests needing pyIMSRG skip if it is not 
   it must be 1, otherwise the two OpenMP runtimes crash.
 * Results on the GPU are expected to agree with the CPU to rounding (same float64 algorithms, different
   summation order); `pytest --device cuda` checks every component against imsrg++.
+
+## Shell model (pyimsrg.shellmodel) on a GPU
+
+Memory of a diagonalization of M-scheme dimension D (float64):
+
+* the Lanczos basis: (m + 1) vectors of D numbers, m = max(2k + 20, 30) for k states of one J^pi
+  (31 vectors for one state, 8 D bytes each);
+* a few work vectors (the H and J^2 applications, the J projection, the intermediate M+1 basis of J_+);
+* the plans: index tensors of the species maps (int64), about (number of jumps per determinant) x (number of
+  determinants) per species and word type, small compared to the vectors for large D;
+* the work arrays of the GEMMs, bounded by `pyimsrg.shellmodel.engine.CHUNK_ELEMENTS` (2^25 elements on a CPU,
+  `CHUNK_ELEMENTS_GPU` = 2^27 on a GPU, 1 GB each; lower it if memory is short).
+
+So D up to about 2-3e8 fits on an 80 GB H100 with the Lanczos vectors on the GPU.  Beyond, keep the Lanczos
+vectors in host memory (`store_device=cpu` in `ShellModel`, `sm_store_device=cpu` in a pyimsrg run,
+`--store-device cpu` in `scripts/benchmark_shell.py`): the reorthogonalization then runs on the host
+(32 (m + 1) D bytes of host memory traffic per Lanczos step) and only the vector being multiplied is copied to
+the GPU.  `scripts/benchmark_shell.py` prints the time of one H application, of one J^2 application and of
+one J projection, the diagonalization and the peak GPU memory for a given nucleus.
+
+Every Lanczos vector is J-projected (as KSHELL): at M = J the states of J are the kernel of J_+, and
+P x = x - J_- y with (J_+ J_-) y = J_+ x solved by conjugate gradients on the M+1 basis (at most J_max - M
+iterations of two one-body passes).  A projection costs about one H application for the largest spaces.
+
+Measured on one H100 (Fir, `scripts/benchmark_shell.py`, lowest 0+ state(s), float64):
+
+| nucleus (interaction) | M-scheme dim | plan setup | one H | one projection | Lanczos steps | solve | peak GPU memory |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Ti48 (GXPF1A) | 6.3e5 | 2.6 s | 0.039 s | 0.07 s | 60 | 5.8 s | 0.5 GB |
+| Cr48 (GXPF1A), 3 states | 2.0e6 | 1.0 s | 0.071 s | 0.14 s | 100 | 17 s | 1.0 GB |
+| Zn70 (JUN45) | 4.8e6 | 89 s | 0.22 s | 0.20 s | 60 | 26 s | 6.4 GB |
+| Ge76 (JUN45) | 1.7e7 | 15 s | 0.70 s | 0.37 s | 75 | 80 s | 7.6 GB |
+| Fe52 (GXPF1A) | 1.1e8 | 6 s | 1.06 s | 1.26 s | 75 | 184 s | 42 GB |
+| Se76 (JUN45), vectors on the host | 6.8e8 | 71 s | 14.3 s | 11.9 s | | (~35 min estimated) | 56 GB |
+
+The plan setup (species maps, built on the host with numpy) is largest for big neutron spaces (Zn70: 6.5e5
+neutron determinants); it is done once per nucleus, M and parity.  On a laptop CPU (8 threads) one H
+application for Ti48 takes 1.7 s (45x slower): the dense GEMMs over the words suit a GPU.

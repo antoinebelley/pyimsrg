@@ -9,6 +9,10 @@
 #
 # One H100 (80 GB) is enough up to emax=12; emax=14 is at or beyond the limit of one H100 (see the
 # memory estimates in docs/hpc.md).  pyimsrg uses a single GPU, so request one GPU per job.
+#
+# Add sm_states=... (and sm_nucleus, sm_daughter, sm_daughter_states) to diagonalize the valence-space
+# Hamiltonian and evaluate the operators on the same GPU at the end of the run (no KSHELL job), e.g.
+#   sbatch scripts/slurm_fir.sh ... Operators=M0nu_GT_7.72_none sm_nucleus=Ca48 sm_states=0+1 sm_daughter=Ti48
 # Adjust --account, --time and --mem to your allocation and case.
 #
 #SBATCH --job-name=pyimsrg

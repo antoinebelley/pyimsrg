@@ -17,6 +17,7 @@ test = ["pytest", "sympy"]
 
 [project.scripts]
 pyimsrg = "pyimsrg.cli:main"
+pyimsrg-shell = "pyimsrg.shellmodel.toolkit:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

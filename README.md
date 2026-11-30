@@ -285,6 +285,66 @@ The script itself also runs unchanged with `from pyimsrg.compat import *` (appro
 the factorized double commutators run, the perturbative triples raise `NotImplementedError`).  Both reproduce the imsrg++ bindings to ~1e-13 for H and Rp2 at
 every order (`tests/test_mbpt.py`, and Ca48 in the 0hw-shell with the EM1.8/2.0 NN+3N interaction at emax 4).
 
+## Shell-model diagonalization on the GPU (pyimsrg.shellmodel)
+
+`pyimsrg.shellmodel` diagonalizes a valence-space Hamiltonian in KSHELL `.snt` format and evaluates `.snt`
+operators between its eigenstates, on the CPU or on a GPU, so that a VS-IMSRG job does not have to wait for
+separate KSHELL jobs.  It replaces the KSHELL + transit + `kshell_toolkit.calc_op_exp_vals` chain of
+mylib_python:
+
+* M-scheme basis: proton Slater determinants x neutron ones (bit strings), in blocks of (2M_p, parity_p);
+* the Hamiltonian (and every operator) is applied on the fly as sums of (proton word) x (neutron word),
+  words being short strings of creation/annihilation operators: gather of the source rows, dense GEMM with the
+  m-scheme coefficients, scatter into the target columns (pp and nn parts through the (Z-2)/(N-2) spaces);
+  no matrix is stored;
+* thick-restart Lanczos with full reorthogonalization; states of a given J are computed at M = J with every
+  Lanczos vector J-projected (product of (J^2 - J'(J'+1)) factors, J^2 = J_- J_+ + J_z(J_z+1)), as KSHELL;
+  requests like KSHELL's: `0+3,2+2,1/2-1` or `+5` (lowest states of a parity, any J);
+* energies are reported as eigenvalue + zero-body term of the `.snt` file (as the toolkit); matrix elements
+  as the toolkit: (zero, one, two) parts, the plain matrix element for a scalar operator and the reduced one
+  otherwise (Wigner-Eckart convention of imsrg++), for any rank J, parity and isospin rank (dZ = 0, +-1, +-2:
+  Fermi, Gamow-Teller, E2, M1, DGT, M0nu, ...); the `.snt` files are read with the same hermitian completion
+  as mylib_python, and KSHELL's mass-dependent TBMEs (method 1) are supported;
+* KSHELL's truncations: `hw_truncation` (max, or min and max, excitation in units of hw above the lowest
+  configuration of each nucleus) and `ph_truncation` (`o1_o2_..._min_max-...`: total occupation of the listed
+  `.snt` orbits, protons and neutrons together, for each restriction), alone or together.  The sectors of
+  each species then also carry their weight sums, and a block of the basis holds a proton sector with all
+  the neutron sectors allowed with it.  The Lawson center-of-mass term of KSHELL (`beta_cm`) is not applied,
+  as with kshell_toolkit, which sets `beta_cm = 0` (kshell_ui.py alone uses 10 in cross-shell spaces).
+
+Three ways to use it:
+
+```bash
+# in the same pyimsrg run, right after the .snt files are written (same device, all the operators of the run)
+pyimsrg ... Operators=M0nu_GT_7.72_none,M0nu_F_7.72_none,M0nu_T_7.72_none \
+        sm_nucleus=Ca48 sm_states=0+1 sm_daughter=Ti48 sm_daughter_states=0+1   # -> <intfile>_shell_model.csv
+        # truncations: sm_hw_truncation=2 sm_ph_truncation=4_11_0_2
+
+# command line, on existing files (an operator is path[:rank_J[:rank_Z[:parity]]])
+pyimsrg-shell snt=H.snt nucleus=Ca48 states=0+1 daughter=Ti48 daughter_states=0+1 \
+              ops=GT_2b.snt:0:2,F_2b.snt:0:2 device=cuda output=nme.csv [hw_truncation=2 ph_truncation=...]
+```
+
+```python
+from pyimsrg.shellmodel import ShellModel
+from pyimsrg.shellmodel.toolkit import calc_op_exp_vals      # same arguments and tuples as kshell_toolkit's
+sm = ShellModel("H.snt", device="cuda")
+rows = calc_op_exp_vals(None, "Ca48", [("0+1", "0+1")], fn_op="M0nu_GT_2b.snt", op_rankJ=0, op_rankZ=2,
+                        Nucl_daughter="Ti48", shell_model=sm)   # or hw_truncation=..., ph_truncation=... without sm
+```
+
+Verified against KSHELL (`tests/test_shellmodel.py`): energies of p-, sd-, fp- and f5pg9-shell nuclei (IMSRG,
+USDB, GXPF1A, JUN45) to <1e-6 MeV, and every operator type (GT and Fermi in both directions, E2, M1, E1, DGT,
+M0nu, the Hamiltonian itself, odd-A nuclei) to 1e-7 relative when KSHELL is run with `tol = 1e-12` (with its
+default `tol = 1e-6` KSHELL's own matrix elements scatter by up to 1e-4); with hw truncations (0-2 hw, both
+parities, psd and sdpf-mu), particle-hole truncations (one and two restrictions) and both together, energies,
+M-scheme dimensions and matrix elements agree in the same way.  The phases of the eigenvectors are
+arbitrary, as in KSHELL.  On one H100 the lowest 0+ state of Ge76 in JUN45 (M-scheme dimension 1.7e7) takes
+80 s and that of Fe52 in GXPF1A (1.1e8) 3 minutes; Se76 (6.8e8) needs the Lanczos vectors in host memory
+(`store_device=cpu`) and about 26 s per Lanczos step (docs/hpc.md).  `scripts/benchmark_shell.py` times the
+pieces (H, J^2, projection, solve) on a device.  Not implemented: KSHELL's monopole-based truncation, the Lawson term, a different Hamiltonian for
+the daughter, the isospin of the states.
+
 ## What is supported
 
 | feature | status |

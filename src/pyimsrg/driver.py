@@ -309,6 +309,7 @@ def run(params=None, **kwargs):
         log(f"Core Energy = {solver.H_s.zero:.6f}")
 
     # ------------------------------------------------------------------ operators
+    written_ops = []            # (.snt file, rank_J, rank_T, parity 0/1) for the shell-model step
     opnames += [opff.opname + "_FROMFILE" for opff in opsfromfile]
     if opnames:
         from .observables.registry import operator_from_string
@@ -348,6 +349,7 @@ def run(params=None, **kwargs):
             if op.rank_J + op.rank_T + op.parity < 1:
                 if p.s["valence_file_format"] == "tokyo":
                     write_tokyo(op, intfile + opname + ".snt", "op", p.s["2bme"], p.s["3bme"])
+                    written_ops.append((intfile + opname + ".snt", 0, 0, 0))
                 else:
                     write_nushellx_int(op, intfile + opname + ".int", "op", p.s["2bme"], p.s["3bme"])
             else:
@@ -355,12 +357,63 @@ def run(params=None, **kwargs):
                     op.make_reduced()
                 if p.s["valence_file_format"] == "tokyo":
                     write_tensor_tokyo(intfile + opname + "_2b.snt", op, p.s["2bme"], p.s["3bme"])
+                    written_ops.append((intfile + opname + "_2b.snt", op.rank_J, op.rank_T, op.parity))
                 else:
                     raise NotImplementedError("Tensor operators in NuShellX format are not supported; use tokyo")
+    if p.s["sm_states"]:
+        if not (len(ms.valence) > 0 and p.s["valence_file_format"] == "tokyo"):
+            raise ValueError("sm_states needs a valence space and valence_file_format=tokyo")
+        results["shell_model"] = run_shell_model(p, intfile + ".snt", written_ops, ms)
     solver.cleanup_scratch()
     log(config.profiler.report())
     log(f"Total time: {time.time() - t_start:.2f} s")
     return results
+
+
+def run_shell_model(p, fn_snt, ops, ms):
+    """Diagonalize the valence-space Hamiltonian just written (pyimsrg.shellmodel, on the run's device) and
+    evaluate the operators written by the run: rank_T = 0 ones within each nucleus, the others between the
+    nucleus (ket) and the daughter (bra) when their proton numbers differ by rank_T.  Rows as
+    kshell_toolkit.calc_op_exp_vals, also written to sm_output (default: <intfile>_shell_model.csv)."""
+    from .shellmodel import ShellModel, Snt
+    from .shellmodel.model import _ELEMENTS, parse_nucleus
+    from .shellmodel.toolkit import _write_csv, evaluate
+    nucl = p.s["sm_nucleus"]
+    if nucl == "default":
+        nucl = f"{_ELEMENTS[int(ms.target_Z)]}{int(ms.target_mass)}"
+    dau = nucl if p.s["sm_daughter"] == "default" else p.s["sm_daughter"]
+    spec = p.s["sm_states"]
+    dspec = spec if p.s["sm_daughter_states"] == "default" else p.s["sm_daughter_states"]
+    sdev = None if p.s["sm_store_device"] == "default" else p.s["sm_store_device"]
+    out = p.s["sm_output"]
+    if out == "default":
+        out = p.s["intfile"] + "_shell_model.csv"
+    t0 = time.time()
+    hw = None if p.s["sm_hw_truncation"] == "none" else p.s["sm_hw_truncation"]
+    ph = None if p.s["sm_ph_truncation"] == "none" else p.s["sm_ph_truncation"]
+    sm = ShellModel(fn_snt, device=config.device, store_device=sdev, hw_truncation=hw, ph_truncation=ph)
+    states = {nucl: sm.solve(nucl, spec)}
+    if dau != nucl:
+        states[dau] = sm.solve(dau, dspec)
+    log(f"Shell model ({fn_snt}, {config.device}): {time.time() - t0:.1f} s")
+    res = {"states": {}, "operators": {}}
+    for name, st in states.items():
+        for s in st:
+            log(f"   {name} {s.label:8s} E = {s.E:16.8f}   (dim {s.basis.dim})")
+            res["states"][(name, s.label)] = s.E
+    Zn, Zd = parse_nucleus(nucl)[0], parse_nucleus(dau)[0]
+    for path, rJ, rT, par in ops:
+        op = Snt(path, rank_J=rJ, parity=-1 if par else 1, rank_Z=rT)
+        pairs = [(n, n) for n in states] if rT == 0 else ([(dau, nucl)] if abs(Zd - Zn) == rT else [])
+        for b, k in pairs:
+            rows = evaluate(op, states[b], states[k], sm, b, k)
+            res["operators"][(os.path.basename(path), b, k)] = rows
+            for r in rows:
+                log(f"   {os.path.basename(path)}  <{b} {r[0]}{r[1]}{r[2]}| |{k} {r[4]}{r[5]}{r[6]}>  "
+                    f"zero {r[8]:.8f} one {r[9]:.8f} two {r[10]:.8f}")
+            _write_csv(out, path, b, k, rows)
+    log(f"Shell model done: {time.time() - t0:.1f} s, results in {out}")
+    return res
 
 
 def _write_tensor_debug(op, base, p):

@@ -23,6 +23,10 @@ STRING_PAR = {
     "denominator_partitioning": "Epstein_Nesbet",
     # pyimsrg-specific
     "device": os.environ.get("PYIMSRG_DEVICE", "auto"), "verbose": "true",
+    # shell-model diagonalization of the written .snt files in the same run (pyimsrg.shellmodel): on when
+    # sm_states is given (KSHELL-like '0+3,2+2'); nuclei like 'Ca48' (default: the target A, Z)
+    "sm_states": "", "sm_nucleus": "default", "sm_daughter": "default", "sm_daughter_states": "default",
+    "sm_store_device": "default", "sm_output": "default", "sm_hw_truncation": "none", "sm_ph_truncation": "none",
 }
 
 DOUBLE_PAR = {
