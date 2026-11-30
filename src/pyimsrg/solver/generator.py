@@ -169,6 +169,43 @@ class Generator:
                 self._set_2b(H, Eta, f, ib, tbc, np.concatenate([tbc.kets_vv, tbc.kets_qv, tbc.kets_qq]),
                              np.concatenate([tbc.kets_cc, tbc.kets_vc]))
                 self._set_2b(H, Eta, f, ib, tbc, np.concatenate([tbc.kets_qv, tbc.kets_qq]), tbc.kets_vv)
+        if Eta.particle_rank > 2 and H.particle_rank > 2 and not self.only_2b_eta:
+            self._set_3b(H, Eta, f, kind)
+
+    def _set_3b(self, H, Eta, f, kind):
+        """ConstructGenerator_SingleRef_3body (ppp|ccc) / ConstructGenerator_ShellModel_3body (ppp|ccc, ppp|ccv,
+        ppp|cvv, ppp|vvv except vvv|vvv; p = v or q), denominators h_a + h_b + h_c - h_i - h_j - h_k."""
+        E3 = Eta.allocate_three()
+        if H.three is None:
+            return
+        ms = H.ms
+        cvq = np.full(ms.norbits, 2, dtype=np.int64)
+        cvq[list(ms.core)] = 0
+        cvq[list(ms.valence)] = 1
+        sp = E3.space
+        h = self.h1
+        for ib, (chb, chk) in enumerate(E3.layout.blocks):
+            if chb != chk:
+                continue
+            c = sp.channels[chb]
+            o = np.stack([cvq[c.p], cvq[c.q], cvq[c.r]], axis=1)
+            if kind == "single":
+                bra, ket = np.all(o > 0, axis=1), np.all(o == 0, axis=1)
+                M = bra[:, None] & ket[None, :]
+            else:
+                p_, cv, vv = np.all(o > 0, axis=1), np.all(o < 2, axis=1), np.all(o == 1, axis=1)
+                M = (p_[:, None] & cv[None, :]) | (cv[:, None] & p_[None, :])
+                M &= ~(vv[:, None] & vv[None, :])
+            if not M.any():
+                continue
+            ti = config.to_index
+            e = h[ti(c.p)] + h[ti(c.q)] + h[ti(c.r)]
+            D = e[:, None] - e[None, :]
+            Mt = torch.as_tensor(M, device=config.device)
+            eta = torch.where(Mt, f(H.three.get_block(chb, chk), D), 0.0)
+            if kind == "single":
+                eta = eta - eta.T
+            E3.block(ib).copy_(eta)
 
     def _set_1b(self, H, Eta, f, i, a):
         if i.numel() == 0:

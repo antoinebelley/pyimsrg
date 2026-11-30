@@ -207,17 +207,20 @@ def test_commutator_with_one_body_operator(me2j_emax2, monkeypatch):
 
 
 def test_compat_vs_mbpt_names():
-    """The names VS-MBPT.py uses besides those of the IMSRG flow (imsrg3f2 included; IMSRG(3) raises)."""
+    """The names VS-MBPT.py uses besides those of the IMSRG flow (imsrg3f2 and the IMSRG(3) switches)."""
+    from pyimsrg.commutator import imsrg3
     ms = compat.ModelSpace(2, "O22", "0hw-shell")
     ms.SetEmax3Body(2)
     assert ms.GetEmax3Body() == 2
-    compat.Commutator.SetUseIMSRG3N7(False)
-    with pytest.raises(NotImplementedError):
-        compat.Commutator.SetUseIMSRG3N7(True)
+    compat.Commutator.SetUseIMSRG3(True)
+    compat.Commutator.SetUseIMSRG3N7(True)
+    assert imsrg3.use_imsrg3 and all(imsrg3.term_on[t] == (t in imsrg3.N7_TERMS) for t in imsrg3.TERMS)
+    compat.Commutator.SetUseIMSRG3(False)
+    assert not imsrg3.use_imsrg3 and not any(imsrg3.term_on.values())
     X = compat.Operator(ms)
     compat.Commutator.SetPerturbativeTriples(False)
-    with pytest.raises(NotImplementedError):          # comm223ss with three-body storage is IMSRG(3)
-        compat.Commutator.comm223ss(X, X, X)
+    compat.Commutator.comm223ss(X, X, X)              # comm223ss into the three-body part (IMSRG(3)): zero here
+    assert X.op.three_body_norm() == 0.0
     W = compat.Operator(ms)
     W.ZeroBody = 1.0
     compat.Commutator.SetPerturbativeTriples(True)

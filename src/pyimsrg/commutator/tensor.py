@@ -309,8 +309,11 @@ def _symmetrize_tensor(Z):
 def commutator_scalar_tensor(X, Y, terms=None):
     """Z = [X, Y] with X a non-reduced scalar (rank_J = 0) and Y a reduced tensor (CommutatorScalarTensor)."""
     from ..operator import Operator
+    from . import imsrg3
     ms = Y.ms
-    Z = Operator(ms, Y.rank_J, Y.rank_T, (X.parity + Y.parity) % 2, Y.particle_rank, herm=_zherm(X, Y), reduced=True)
+    # imsrg++ gives Z the particle rank of Y; with the tensor IMSRG(3) terms on, Z always has a three-body part
+    prank = max(Y.particle_rank, 3) if imsrg3.tensor_terms_on() else Y.particle_rank
+    Z = Operator(ms, Y.rank_J, Y.rank_T, (X.parity + Y.parity) % 2, prank, herm=_zherm(X, Y), reduced=True)
     on = (lambda t: terms is None or t in terms)
     if on("comm111st"):
         comm111st(X, Y, Z)
@@ -322,6 +325,11 @@ def commutator_scalar_tensor(X, Y, terms=None):
         comm222_pp_hh_221st(X, Y, Z)
     if on("comm222_phst"):
         _import_phst()(X, Y, Z)
+    if imsrg3.tensor_terms_on():
+        if Y.rank_T != 0:
+            raise NotImplementedError("IMSRG(3) tensor commutators with isospin-changing operators")
+        Z.allocate_three()
+        imsrg3.add_imsrg3_tensor_terms(X, Y, Z, terms)
     if Z.rank_J > 0:
         _symmetrize_tensor(Z)
     return Z

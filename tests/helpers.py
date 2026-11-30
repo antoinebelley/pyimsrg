@@ -103,3 +103,64 @@ def compare_snt(path, golden, rtol=1e-10, atol=1e-10, header_rtol=1e-7):
         worst = max(worst, float(d.max(initial=0)))
         assert np.all(d <= atol + rtol * np.abs(b)), f"row {i}: {a.tolist()} vs golden {b.tolist()}"
     return worst
+
+
+# ------------------------------------------------------------------------------ three-body parts (IMSRG(3))
+def three_from_cpp(cop, op):
+    """Fill op.three (allocated if needed) with the three-body part of the pyIMSRG operator cop (pn mode)."""
+    import torch
+    X = op.allocate_three()
+    sp = X.space
+    T3 = cop.ThreeBody
+    scalar = op.rank_J == 0
+    for ib, (chb, chk) in enumerate(X.layout.blocks):
+        cb, ck = sp.channels[chb], sp.channels[chk]
+        M = np.zeros((cb.nkets, ck.nkets))
+        for i in range(cb.nkets):
+            a, b, c, Jab = int(cb.p[i]), int(cb.q[i]), int(cb.r[i]), int(cb.Jpq[i])
+            for j in range(ck.nkets):
+                d, e, f, Jde = int(ck.p[j]), int(ck.q[j]), int(ck.r[j]), int(ck.Jpq[j])
+                if scalar:
+                    M[i, j] = T3.GetME_pn(Jab, Jde, cb.twoJ, a, b, c, d, e, f)
+                else:
+                    M[i, j] = T3.GetME_pn_tensor(Jab, cb.twoJ, Jde, ck.twoJ, a, b, c, d, e, f)
+        X.block(ib).copy_(torch.as_tensor(M))
+    return X
+
+
+def three_to_cpp(op, cop, cms):
+    """Copy op.three into the (pn-mode, allocated) three-body part of the pyIMSRG operator cop."""
+    X = op.three
+    sp = X.space
+    T3 = cop.ThreeBody
+    for ib, (chb, chk) in enumerate(X.layout.blocks):
+        cb, ck = sp.channels[chb], sp.channels[chk]
+        ccb = cms.GetThreeBodyChannelIndex(cb.twoJ, cb.parity, cb.twoTz)
+        cck = cms.GetThreeBodyChannelIndex(ck.twoJ, ck.parity, ck.twoTz)
+        M = X.block(ib).cpu().numpy()
+        for i in range(cb.nkets):
+            for j in range(ck.nkets):
+                if chb == chk and j > i:
+                    continue
+                T3.SetME_pn_ch(ccb, cck, i, j, float(M[i, j]))
+
+
+def random_pair3(cms, ms, hx, hy, rank=(0, 0, 0)):
+    """Random C++ operators with three-body parts (pn mode) and their Python copies (one-, two-, three-body)."""
+    ut = cpp_bridge.pyIMSRG.UnitTest(cms)
+    cX = ut.RandomOp(cms, 0, 0, 0, 3, hx)
+    cY = ut.RandomOp(cms, rank[0], rank[1], rank[2], 3, hy)
+    X = py_from_cpp(cX, ms, 0, 0, 0, hx)
+    Y = py_from_cpp(cY, ms, *rank, herm=hy)
+    three_from_cpp(cX, X)
+    three_from_cpp(cY, Y)
+    return cX, cY, X, Y
+
+
+def new_cpp_op3(cms, rank_J=0, rank_T=0, parity=0, herm=1):
+    """Zero pyIMSRG operator with an allocated pn three-body part."""
+    pyIMSRG = cpp_bridge.pyIMSRG
+    cop = pyIMSRG.Operator(cms, rank_J, rank_T, parity, 3)
+    {1: cop.SetHermitian, -1: cop.SetAntiHermitian, 0: cop.SetNonHermitian}[herm]()
+    cop.ThreeBody.SetMode("pn")
+    return cop

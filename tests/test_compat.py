@@ -99,8 +99,6 @@ def test_compat_unsupported_switches():
     assert not factorized.use_1b_intermediates and not factorized.use_2b_intermediates
     compat.BCH.SetUseFactorizedCorrection(True)            # IMSRG(3f2) switches are available
     assert bch.use_factorized_correction and bch.use_factorized_correction_bch_product
-    with pytest.raises(NotImplementedError):
-        compat.Commutator.SetUseIMSRG3(True)
     for cls in (compat.IMSRGSolverPV, compat.GeneratorPV):
         with pytest.raises(NotImplementedError):
             cls()

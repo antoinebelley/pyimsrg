@@ -188,8 +188,8 @@ from pyimsrg.compat import *        # instead of: from pyIMSRG import *
 
 and selects the device with `PYIMSRG_DEVICE=cuda`.  The `run`/`run_combine_delta` flows of
 imsrg_toolkit (`imsrg.py`) reproduce imsrg++ to ~1e-12 (energies, MP2, MP3, `.snt` files;
-`tests/test_compat.py`).  The parity-violating solvers (`IMSRGSolverPV`, `GeneratorPV`) and IMSRG(3)
-are not available and raise `NotImplementedError`.
+`tests/test_compat.py`).  The parity-violating solvers (`IMSRGSolverPV`, `GeneratorPV`) are not available
+and raise `NotImplementedError`.
 
 ### IMSRG(3f2)
 
@@ -205,8 +205,56 @@ recouplings.  The perturbative triples (`IMSRGSolver.CalculatePerturbativeTriple
 elements between occupied and unoccupied three-body states are built channel by channel and never stored.
 Each topology, the flow, the final transformation and the triples reproduce the imsrg++ bindings to
 ~1e-12 or better (`tests/test_factorized.py`, `tests/test_triples.py`), and VS-MBPT.py with
-`approx = 'imsrg3f2'` gives the same .snt files.  Scalar operators only (as in imsrg++).  On a CPU the
-two-body-intermediate commutators and the triples are 4-5x slower than imsrg++ on the same number of threads.
+`approx = 'imsrg3f2'` gives the same .snt files.  On a CPU the two-body-intermediate commutators and the
+triples are 4-5x slower than imsrg++ on the same number of threads.
+
+Tensor operators (any J rank, either parity, any isospin rank) have their own factorized double commutators
+(`pyimsrg/commutator/factorized_tensor.py`, selected automatically by `comm223_231` / `comm223_232` and hence by
+the BCH correction).  imsrg++ has no such code (its factorized commutators abort on a J-tensor).  The
+diagrams are those of the scalar code with tensor products, tensor partial traces and the tensor Pandya
+transform (9j) and its inverse; the conjugate diagrams are evaluated with Gamma in its own position instead of
+through its hermiticity.  For Lambda = 0 every topology equals the scalar one, and for Lambda = 1, 2, 3 (both
+parities) the result equals the nested IMSRG(3) tensor commutators of imsrg++ (comm231st + comm232st of
+comm223st, untruncated E3max) to ~1e-15 (`tests/test_factorized_tensor.py`), also for isospin-changing
+operators (Gamow-Teller- and Fermi-like T = 1, double-beta-like T = 2, Lambda = 0-2, both parities).  In the
+cross-coupled matrices a T > 0 operator joins channels of different |Tz| (both pair orderings share a channel).  At emax 4 an E2 operator takes
+~6 s (one-body part) and ~35 s (two-body part) per call, 20-30x the scalar cost: the 9j recouplings are
+done element by element.
+
+### IMSRG(3)
+
+`IMSRG3=true` (with `e3max`, `imsrg3_n7`, `imsrg3_mp4`, `threebody_threshold`) runs the full IMSRG(3) flow:
+the 13 three-body commutator terms of imsrg++ (`pyimsrg/commutator/imsrg3.py`, three-body operators in pn
+storage, `pyimsrg/threebody.py`), the three-body parts of the generators (`ppp|ccc` for the single-reference
+ones, `ppp|ccv ...` for the shell-model ones), and BCH with three-body operators.  In Python,
+`commutator.imsrg3.set_use_imsrg3(True)` (or `compat.Commutator.SetUseIMSRG3`).  Each term matches the imsrg++
+bindings to ~1e-16 (`tests/test_imsrg3.py`), and the flows (O16, He4, He6 with a p-shell valence space at
+emax 2) match imsrg++ at every step, with identical effective interactions.  The particle-hole recouplings use
+index plans computed once per model space (a few seconds), after which all 13 terms together take about 1 s at
+emax 2 (E3max 4), similar to single-threaded imsrg++.  In the flow only scalar operators get three-body parts
+(as in the imsrg++ driver); `imsrg3_at_end` and `imsrg3_no_qqq` are not ported.
+
+The 12 tensor IMSRG(3) terms of imsrg++ (scalar X, tensor Y: `comm331st`, `comm231st`, `comm132st`,
+`comm232st`, `comm133st`, `comm223st`, `comm233_pp_hhst`, `comm233_phst`, `comm332_ppph_hhhpst`,
+`comm332_pphhst`, `comm333_ppp_hhhst`, `comm333_pph_hhpst`) are in `pyimsrg/commutator/imsrg3t.py`.  As in
+imsrg++ they are reachable only from Python: `commutator.imsrg3.set_use_imsrg3_tensor(True)` or
+`set_use_imsrg3_n7_tensor(True)` (`compat.Commutator.SetUseIMSRG3_Tensor` / `SetUseIMSRG3N7_Tensor`) adds them
+to `commutator_scalar_tensor` and hence to BCH; the output then has a three-body part.  Isospin rank 0 only.
+Each term matches imsrg++ (every term isolated in `CommutatorScalarTensor`, He6 and O16, Lambda = 0-3, both
+parities and hermiticities, E3max 2-4) to ~1e-13 (`tests/test_imsrg3t.py`), with two exceptions:
+
+* imsrg++'s `comm233_pp_hhst` tests `Triangle(twoj1, 2*Lambda, twoj1)` (for `twoj2`) before its ket-side
+  `Y2 X3` term, which drops that term when the bra channel has 2J < Lambda.  pyimsrg computes the correct
+  expression; `imsrg3t.cpp_compat_233pp = True` reproduces imsrg++ (used by the tests).
+* `comm333_pph_hhpst` with Lambda > 0 and E3max >= 3 differs by 1e-8 - 2e-6 relative, scattered over many elements;
+  Lambda = 0 agrees to 1e-13 with imsrg++ and with the scalar `comm333_pph_hhpss`.  imsrg++ skips products of
+  6j symbols below 1e-9 in this term, the likely cause (not verified element by element).
+
+The terms above n^7 are cross-coupled products in which the pairs (ab) of the three-body states are treated as
+particles (Pandya transforms with 9j symbols); the index work is cached per model space.  At emax 2, E3max 4,
+Lambda = 2 (He6) the 12 terms take ~40 s per call after the first one (imsrg++ single-threaded: `comm332_pphhst`
+33 s, `comm233_phst` 430 s on their own); `comm232st` (6 s vs 2 s) and `comm223st` (2.6 s vs 4 s) are the
+n^7 ones that cost most.
 
 ### Valence-space MBPT (VS-MBPT.py)
 
@@ -259,9 +307,8 @@ commutators (`pyimsrg/commutator/tensor.py`) and the reduced normal ordering
 Not supported (the run stops with `NotImplementedError` instead of silently doing something else,
 see `driver._check_supported`):
 
-* the flags `IMSRG3`, `imsrg3_n7`, `imsrg3_mp4`, `imsrg3_at_end`, `use_brueckner_bch`, `goose_tank`,
-  `only_2b_omega`, `relativistic_correction`
-  (`driver.UNSUPPORTED_FLAGS`),
+* the flags `imsrg3_at_end`, `use_brueckner_bch`, `goose_tank`, `only_2b_omega`, `relativistic_correction`
+  (`driver.UNSUPPORTED_FLAGS`), and `imsrg3_no_qqq` with `IMSRG3=true`,
 * `method` other than `magnus` / `NSmagnus` / `HF` (`flow`, `brueckner`, `MP3`, ...),
 * `fmt2` other than `me2j` (navratil, oslo, ...), `3bme_type` other than `no2b` (full `.me3j`, mono, ...),
 * `basis=NAT` and the other natural-orbital options,

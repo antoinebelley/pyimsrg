@@ -71,12 +71,14 @@ def test_factorized_drivers_default_switches(cpp, operators, term):
     assert_close_to_cpp(Z, cZ, rtol=1e-12, what=term)
 
 
-def test_factorized_tensor_operators_raise():
+def test_factorized_needs_scalar_eta():
+    """Tensor (and isospin-changing) Gamma go to factorized_tensor.py (tests/test_factorized_tensor.py); a
+    non-scalar Eta is not implemented."""
     ms = make_ms(2, "O16", "O16")
-    Eta, Z = Operator(ms, herm=-1), Operator(ms)
-    E2 = Operator(ms, 2, 0, 0, 2)
+    Eta = Operator(ms, 1, 0, 0, 2, herm=-1)
+    GT = Operator(ms, 1, 1, 0, 2)
     with pytest.raises(NotImplementedError):
-        F.comm223_232(Eta, E2, Z)
+        F.comm223_232(Eta, GT, Operator(ms, 1, 1, 0, 2))
 
 
 def imsrg3f2_flow(lib, me2j, ref, valence, factorized, triples=False):

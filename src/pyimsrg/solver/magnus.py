@@ -120,7 +120,8 @@ def _omega_filename(scratch, n):
 
 
 def save_operator(op, filename):
-    np.savez(filename, zero=op.zero, one=op.one.cpu().numpy(), two=op.two.data.cpu().numpy())
+    extra = {} if op.three is None else {"three": op.three.data.cpu().numpy()}
+    np.savez(filename, zero=op.zero, one=op.one.cpu().numpy(), two=op.two.data.cpu().numpy(), **extra)
 
 
 def load_operator_into(op, filename):
@@ -128,6 +129,8 @@ def load_operator_into(op, filename):
     op.zero = float(d["zero"])
     op.one = config.to_device(d["one"])
     op.two.data = config.to_device(d["two"])
+    if "three" in d:
+        op.allocate_three().data = config.to_device(d["three"])
     return op
 
 
@@ -338,8 +341,8 @@ class IMSRGSolver:
         H = self.H_s
         om = self.omegas[-1]
         line = (f"{self.istep:5d}{self.s:12.5f}{H.zero:16.9f}{H.norm():16.9f}{0.0:16.9f}"
-                f"{om.one_body_norm():16.9f}{om.two_body_norm():16.9f}{0.0:16.9f}"
-                f"{self.eta.one_body_norm():16.9f}{self.eta.two_body_norm():16.9f}{0.0:16.9f}"
+                f"{om.one_body_norm():16.9f}{om.two_body_norm():16.9f}{om.three_body_norm():16.9f}"
+                f"{self.eta.one_body_norm():16.9f}{self.eta.two_body_norm():16.9f}{self.eta.three_body_norm():16.9f}"
                 f"{config.profiler.counter['N_Commutators']:7d}{mp2_energy(H):16.9f}{0:7d}"
                 f"{time.time() - self.t_start:12.3f}")
         log(line)

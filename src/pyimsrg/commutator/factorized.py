@@ -7,8 +7,9 @@ the diagrams factorize into one-body ("chi1b", fast) or two-body ("chi2b", slow)
     comm223_231(Eta, Gamma, Z):  Z_1b += [Eta, [Eta, Gamma]_3b]_1b
     comm223_232(Eta, Gamma, Z):  Z_2b += [Eta, [Eta, Gamma]_3b]_2b
 
-As in imsrg++, the hermiticity used for Z is that of Gamma (Eta anti-hermitian), the operators are scalars,
-and the module switches ``use_1b_intermediates`` / ``use_2b_intermediates`` select the topologies.
+As in imsrg++, the hermiticity used for Z is that of Gamma (Eta anti-hermitian) and the module switches
+``use_1b_intermediates`` / ``use_2b_intermediates`` select the topologies.  A tensor (or parity-changing) Gamma
+goes to commutator/factorized_tensor.py (not in imsrg++; checked against its nested IMSRG(3) tensor commutators).
 
 The 1b-intermediate topologies are written with the kernels of the IMSRG(2) commutators:
 per-channel products  A diag(w) B  of two-body blocks (as the pp/hh ladder), the one-body contraction
@@ -647,9 +648,31 @@ def _not_reduced(op):
     return op
 
 
+def _run_tensor(name, Eta, Gamma, Z):
+    """Tensor (or parity-changing) Gamma: commutator/factorized_tensor.py, with reduced Gamma and Z."""
+    from . import factorized_tensor as FT
+    if not Eta.is_scalar:
+        raise NotImplementedError("Factorized double commutators need a scalar Eta")
+    Eta = _not_reduced(Eta)
+    if not Gamma.reduced:
+        Gamma = Gamma.copy().make_reduced()
+    z_was_reduced = Z.reduced
+    if not z_was_reduced:
+        Z.make_reduced()
+    if use_1b_intermediates:
+        getattr(FT, name + "_chi1b")(Eta, Gamma, Z)
+    if use_2b_intermediates:
+        getattr(FT, name + "_chi2b")(Eta, Gamma, Z)
+    if not z_was_reduced:
+        Z.make_not_reduced()
+
+
 def _run(chi1b, chi2b, Eta, Gamma, Z):
     if not (use_1b_intermediates or use_2b_intermediates):
         return              # both topologies switched off: nothing to add (as imsrg++)
+    if not (Gamma.is_scalar and Z.is_scalar):
+        _run_tensor("comm223_231" if chi1b is comm223_231_chi1b else "comm223_232", Eta, Gamma, Z)
+        return
     _check(Eta, Gamma, Z)
     Eta, Gamma = _not_reduced(Eta), _not_reduced(Gamma)
     z_was_reduced = Z.reduced

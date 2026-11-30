@@ -23,7 +23,7 @@ from .parameters import Parameters
 from .physconst import DARWIN_FOLDY, NEUTRON_RCH2, PROTON_RCH2
 from .solver.magnus import IMSRGSolver, mp2_energy
 
-UNSUPPORTED_FLAGS = ["IMSRG3", "imsrg3_n7", "imsrg3_mp4", "imsrg3_at_end", "use_brueckner_bch", "goose_tank",
+UNSUPPORTED_FLAGS = ["imsrg3_at_end", "use_brueckner_bch", "goose_tank",
                      "only_2b_omega", "relativistic_correction"]
 
 
@@ -31,6 +31,8 @@ def _check_supported(p):
     for f in UNSUPPORTED_FLAGS:
         if p.flag(f):
             raise NotImplementedError(f"Option {f}=true is not supported by pyimsrg (yet)")
+    if p.flag("IMSRG3") and p.flag("imsrg3_no_qqq"):      # only acts on the IMSRG(3) terms
+        raise NotImplementedError("Option imsrg3_no_qqq=true is not supported by pyimsrg (yet)")
     if p.s["method"] not in ("magnus", "NSmagnus", "HF"):
         raise NotImplementedError(f"method={p.s['method']} is not supported by pyimsrg (supported: magnus, NSmagnus, HF)")
     if p.s["fmt2"] != "me2j":
@@ -141,6 +143,7 @@ def run(params=None, **kwargs):
     p = params
     config.VERBOSE = p.s["verbose"] != "false"
     config.set_device(p.s["device"])
+    config.profiler.reset()
     log(f"######  pyimsrg  (device = {config.device})")
     log(p.dump())
     _check_supported(p)
@@ -214,6 +217,21 @@ def run(params=None, **kwargs):
     log(f"EMP2 = {emp2:.8f}\nTo 2nd order, E = {HNO.zero + emp2:.8f}")
 
     # ------------------------------------------------------------------ IMSRG
+    from .commutator import imsrg3
+    imsrg3.set_threebody_threshold(p.d["threebody_threshold"])
+    if p.flag("IMSRG3"):
+        nst = sum(c.nkets for c in imsrg3.get_space(ms).channels)
+        log(f"You have chosen IMSRG3. good luck...  (E3max = {ms.e3max}, {nst} three-body states)")
+        HNO.allocate_three()                 # zero three-body part in pn storage
+    imsrg3.set_use_imsrg3(p.flag("IMSRG3"))
+    imsrg3.set_use_imsrg3_n7(p.flag("imsrg3_n7"))
+    imsrg3.set_use_imsrg3_mp4(p.flag("imsrg3_mp4"))
+    if p.flag("IMSRG3"):
+        log("Using IMSRG(3) commutators. This will probably be slow...")
+    if p.flag("imsrg3_n7"):
+        log("  only including IMSRG3 commutator terms that scale up to n7")
+    if p.d["threebody_threshold"] > 1e-12:
+        log(f"skipping IMSRG(3) commutator terms if norm of either operator is below {p.d['threebody_threshold']}")
     solver = IMSRGSolver(HNO)
     solver.method = method
     solver.set_denominator_partitioning(p.s["denominator_partitioning"])
@@ -241,6 +259,8 @@ def run(params=None, **kwargs):
         solver.set_ds(ds_0)
         solver.set_dsmax(dsmax)
     solver.solve()
+    if p.flag("IMSRG3"):
+        log(f"Norm of 3-body = {solver.H_s.three_body_norm()}")
     dE_triples = None
     if p.flag("perturbative_triples") and method == "magnus":
         dE_triples = solver.calculate_perturbative_triples()

@@ -235,7 +235,7 @@ def _drop_zero_two_body(op):
     The terms with two-body parts on both sides are then skipped, which makes commutators with a one-body
     operator (the [Omega, H0] of the perturbative Magnus expansion) cheap.  The result is unchanged.
     """
-    if op.particle_rank > 1 and not bool(op.two.data.any()):
+    if op.particle_rank > 1 and not bool(op.two.data.any()) and (op.three is None or not bool(op.three.data.any())):
         op = copy.copy(op)
         op.particle_rank = 1
     return op
@@ -256,15 +256,18 @@ def commutator_scalar_scalar(X, Y, terms=None):
         Z.herm = 0
         return Z
     from ..operator import Operator
+    from . import imsrg3
     X, Y = _drop_zero_two_body(X), _drop_zero_two_body(Y)
     ms = Y.ms
-    Z = Operator(ms, 0, 0, 0, 2)
+    Z = Operator(ms, 0, 0, 0, 3 if imsrg3.use_imsrg3 else 2)
     if X.herm * Y.herm == 1:
         Z.herm = -1
     elif X.herm * Y.herm == -1:
         Z.herm = 1
     else:
         Z.herm = 0
+    if imsrg3.use_imsrg3:
+        Z.allocate_three()
     on = (lambda t: terms is None or t in terms)
     if on("comm110ss"):
         comm110ss(X, Y, Z)
@@ -280,4 +283,6 @@ def commutator_scalar_scalar(X, Y, terms=None):
         comm222_pp_hh_221ss(X, Y, Z)
     if on("comm222_phss"):
         comm222_phss(X, Y, Z)
+    if imsrg3.use_imsrg3:
+        imsrg3.add_imsrg3_terms(X, Y, Z, terms)
     return Z

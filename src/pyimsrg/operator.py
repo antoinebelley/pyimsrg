@@ -127,6 +127,27 @@ class Operator:
         self.one = torch.zeros((ms.norbits, ms.norbits), dtype=DTYPE, device=config.device)
         self.layout = get_layout(ms, rank_J, rank_T, parity)
         self.two = TwoBodyME(self.layout)
+        self.three = None          # threebody.ThreeBodyME when the three-body part is allocated (IMSRG(3))
+
+    # ------------------------------------------------------------ three-body part
+    @property
+    def herm(self):
+        return self._herm
+
+    @herm.setter
+    def herm(self, h):
+        self._herm = h
+        three = self.__dict__.get("three")
+        if three is not None:
+            three.herm = h
+
+    def allocate_three(self):
+        """Allocate a zero three-body part (pn storage of the model space's three-body space) and return it."""
+        from .threebody import ThreeBodyME, get_space
+        if self.three is None:
+            self.three = ThreeBodyME(get_space(self.ms), self.rank_J, self.rank_T, self.parity, self.herm)
+        self.particle_rank = max(self.particle_rank, 3)
+        return self.three
 
     # ------------------------------------------------------------ properties
     @property
@@ -150,6 +171,8 @@ class Operator:
         new.__dict__.update(self.__dict__)
         new.one = self.one.clone()
         new.two = self.two.copy()
+        if self.three is not None:
+            new.three = self.three.copy()
         return new
 
     # ------------------------------------------------------------ arithmetic
@@ -168,8 +191,15 @@ class Operator:
         self.zero += other.zero
         self.one += other.one
         self.two.data += other.two.data
+        self._add_three(1.0, other)
         self.particle_rank = max(self.particle_rank, other.particle_rank)
         return self
+
+    def _add_three(self, a, other):
+        if getattr(other, "three", None) is None:
+            return
+        three = self.allocate_three()
+        three.data.add_(other.three.data, alpha=a)
 
     def __isub__(self, other):
         if isinstance(other, (int, float)):
@@ -179,6 +209,7 @@ class Operator:
         self.zero -= other.zero
         self.one -= other.one
         self.two.data -= other.two.data
+        self._add_three(-1.0, other)
         self.particle_rank = max(self.particle_rank, other.particle_rank)
         return self
 
@@ -186,6 +217,8 @@ class Operator:
         self.zero *= x
         self.one *= x
         self.two.data *= x
+        if self.three is not None:
+            self.three.data *= x
         return self
 
     def __itruediv__(self, x):
@@ -220,12 +253,15 @@ class Operator:
         self.zero += a * other.zero
         self.one.add_(other.one, alpha=a)
         self.two.data.add_(other.two.data, alpha=a)
+        self._add_three(a, other)
         return self
 
     def erase(self):
         self.zero = 0.0
         self.one.zero_()
         self.two.data.zero_()
+        if self.three is not None:
+            self.three.erase()
         return self
 
     def scale_zero_body(self, x):
@@ -249,12 +285,14 @@ class Operator:
         return math.sqrt(float(torch.dot(w, self.two.data * self.two.data)))
 
     def three_body_norm(self):
-        return 0.0
+        """ThreeBodyStorage_pn::Norm (zero when the three-body part is not allocated)."""
+        return self.three.norm() if self.three is not None else 0.0
 
     def norm(self):
         n1 = self.one_body_norm()
         n2 = self.two_body_norm()
-        return math.sqrt(n1 * n1 + n2 * n2)
+        n3 = self.three_body_norm()
+        return math.sqrt(n1 * n1 + n2 * n2 + n3 * n3)
 
     # ------------------------------------------------------------ reduced <-> not reduced
     def make_reduced(self):

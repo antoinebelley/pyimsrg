@@ -33,6 +33,9 @@ from .normal_ordering import (do_normal_ordering, do_normal_ordering_core, renor
 from .observables.basic import trel_op
 from .observables.registry import operator_from_string
 from .commutator import factorized as _factorized
+from .commutator import imsrg3 as _imsrg3
+from .commutator import imsrg3t as _imsrg3t
+from .commutator.tensor import commutator_scalar_tensor as _commutator_scalar_tensor
 from .solver import bch as _bch
 from .solver.bch import bch_product, bch_transform
 from .solver.generator import Generator as _Generator
@@ -674,13 +677,23 @@ _triples_switch = SimpleNamespace(perturbative_triples=False)
 
 
 def _comm223ss(X, Y, Z):
-    """Commutator::comm223ss: only its perturbative-triples mode (Z.ZeroBody = E_T, denominators from Z.OneBody,
-    E3max of the model space), which never stores the three-body operator."""
+    """Commutator::comm223ss: [X2, Y2]_3b into the three-body part of Z, or in perturbative-triples mode
+    Z.ZeroBody = E_T (denominators from Z.OneBody, E3max of the model space)."""
     if not _triples_switch.perturbative_triples:
-        _not_available("comm223ss with three-body storage (IMSRG(3)); only SetPerturbativeTriples(True) is available")
+        _imsrg3.comm223ss(X.op, Y.op, Z.op)
+        return
     from .solver.triples import perturbative_triples
     ms = X.op.ms
     Z.op.zero = perturbative_triples(X.op, Y.op, Z.op.one, e3max=ms.e3max)
+
+
+def _turn_term(on):
+    def f(term):
+        if term in _imsrg3.term_on:
+            _imsrg3.term_on[term] = on
+        else:
+            _not_available(f"switching the term {term} (only the IMSRG(3) terms)")
+    return f
 
 
 def _raises(feature):
@@ -691,10 +704,22 @@ def _raises(feature):
 
 Commutator = SimpleNamespace(
     Commutator=lambda X, Y: Operator.wrap(_commutator(X.op, Y.op)),
-    SetUseIMSRG3=_only_false("IMSRG(3)"),
-    SetUseIMSRG3N7=_only_false("IMSRG(3n7)"),
+    SetUseIMSRG3=_imsrg3.set_use_imsrg3,
+    SetUseIMSRG3N7=_imsrg3.set_use_imsrg3_n7,
+    SetUseIMSRG3_MP4=_imsrg3.set_use_imsrg3_mp4,
+    SetUseIMSRG3_Tensor=_imsrg3.set_use_imsrg3_tensor,
+    SetUseIMSRG3N7_Tensor=_imsrg3.set_use_imsrg3_n7_tensor,
+    CommutatorScalarTensor=lambda X, Y: Operator.wrap(_commutator_scalar_tensor(X.op, Y.op)),
+    SetThreebodyThreshold=_imsrg3.set_threebody_threshold,
+    TurnOnTerm=_turn_term(True),
+    TurnOffTerm=_turn_term(False),
     SetPerturbativeTriples=_switch(_triples_switch, "perturbative_triples"),
     comm223ss=lambda X, Y, Z: _comm223ss(X, Y, Z),
+    **{t: (lambda t: lambda X, Y, Z: getattr(_imsrg3, t)(X.op, Y.op, Z.op))(t)
+       for t in _imsrg3.TERMS if t != "comm223ss"},
+    # the tensor IMSRG(3) terms bound in pyIMSRG.cc
+    **{t: (lambda t: lambda X, Y, Z: getattr(_imsrg3t, t)(X.op, Y.op, Z.op))(t)
+       for t in ("comm331st", "comm223st", "comm231st", "comm232st", "comm133st", "comm132st")},
     FactorizedDoubleCommutator=SimpleNamespace(
         SetUse_1b_Intermediates=_switch(_factorized, "use_1b_intermediates"),
         SetUse_2b_Intermediates=_switch(_factorized, "use_2b_intermediates"),

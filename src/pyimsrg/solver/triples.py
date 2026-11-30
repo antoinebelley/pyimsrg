@@ -18,83 +18,18 @@ recoupling coefficients of ThreeBodyStorage, and the two sides are joined throug
 
 with unnormalized two-body elements.  Everything below the channel level is a vectorized gather.
 """
-import itertools
 import math
 
 import numpy as np
 import torch
 
 from .. import config
-from ..angmom.wigner import sixj_array
 from ..commutator.tables import expand, gather, get_layout_tables, get_tables
+from ..threebody import SixJHalf as _SixJHalf
+from ..threebody import three_body_states  # noqa: F401  (re-exported)
 
 SQRT2 = math.sqrt(2.0)
 PAIR_CHUNK = 1 << 22         # (bra expansion, ket expansion, a) triples per chunk
-
-
-class _SixJHalf:
-    """t[i1, i2, J1, i3, iJ, J2] = {j1 j2 J1; j3 J J2} with j = i + 1/2 and the half-integer J = iJ + 1/2."""
-
-    def __init__(self, ms, twoJ_max):
-        nj = (ms.one_body_jmax + 1) // 2
-        nJ2 = ms.Jmax + 1
-        nJ3 = (twoJ_max - 1) // 2 + 1
-        j2 = 2 * np.arange(nj) + 1
-        J2 = 2 * np.arange(nJ2)
-        tJ = 2 * np.arange(nJ3) + 1
-        a, b, c, d, e, f = np.meshgrid(j2, j2, J2, j2, tJ, J2, indexing="ij")
-        self.shape = a.shape
-        self.t = config.to_device(sixj_array(a, b, c, d, e, f).reshape(-1))
-
-    def index(self, i1, i2, J1, i3, iJ, J2):
-        s = self.shape
-        return ((((i1 * s[1] + i2) * s[2] + J1) * s[3] + i3) * s[4] + iJ) * s[5] + J2
-
-
-def three_body_states(ms, e3max, emax_3body):
-    """All three-body kets of imsrg++ with their channel: dict (twoJ, parity, twoTz) -> (p, q, r, Jpq) arrays."""
-    e = 2 * ms.n + ms.l
-    orbs = [i for i in range(ms.norbits) if e[i] <= emax_3body]
-    if not orbs:
-        return {}
-    P, Q, R = np.array(list(itertools.combinations_with_replacement(orbs, 3)), dtype=np.int64).T
-    keep = e[P] + e[Q] + e[R] <= e3max
-    P, Q, R = P[keep], Q[keep], R[keep]
-    j2, l, tz2 = ms.j2, ms.l, ms.tz2
-    lo = np.abs(j2[P] - j2[Q]) // 2
-    cnt = (j2[P] + j2[Q]) // 2 - lo + 1
-    idx = np.repeat(np.arange(len(P)), cnt)
-    Jpq = lo[idx] + (np.arange(len(idx)) - np.repeat(np.cumsum(cnt) - cnt, cnt))
-    P, Q, R = P[idx], Q[idx], R[idx]
-    ok = ~((P == Q) & (Jpq % 2 == 1)) & ~((P == Q) & (P == R) & (j2[P] == 1))
-    P, Q, R, Jpq = P[ok], Q[ok], R[ok], Jpq[ok]
-    # total J of each state: |2Jpq - jr| <= twoJ <= 2Jpq + jr
-    lo = np.abs(2 * Jpq - j2[R])
-    cnt = (2 * Jpq + j2[R] - lo) // 2 + 1
-    idx = np.repeat(np.arange(len(P)), cnt)
-    twoJ = lo[idx] + 2 * (np.arange(len(idx)) - np.repeat(np.cumsum(cnt) - cnt, cnt))
-    P, Q, R, Jpq = P[idx], Q[idx], R[idx], Jpq[idx]
-    jp, jq, jr = j2[P], j2[Q], j2[R]
-    jsum = jp + jq + jr
-    bad = (twoJ == jsum) & ((P == Q) | (P == R) | (Q == R))              # ThreeBodyChannel::CheckChannel_ket
-    bad |= (P == Q) & (np.abs(twoJ - jr) == 2 * jp)
-    bad |= (Q == R) & (np.abs(twoJ - jp) == 2 * jq)
-    bad |= (P == Q) & (P == R) & (twoJ > 3 * jp - 3)
-    keep = ~bad
-    P, Q, R, Jpq, twoJ = P[keep], Q[keep], R[keep], Jpq[keep], twoJ[keep]
-    par = (l[P] + l[Q] + l[R]) % 2
-    tz = tz2[P] + tz2[Q] + tz2[R]
-    out = {}
-    key = (twoJ * 2 + par) * 8 + (tz + 3)
-    order = np.argsort(key, kind="stable")
-    key = key[order]
-    bounds = np.flatnonzero(np.diff(key)) + 1
-    for sl in np.split(np.arange(len(key)), bounds):
-        if len(sl) == 0:
-            continue
-        o = order[sl]
-        out[(int(twoJ[o[0]]), int(par[o[0]]), int(tz[o[0]]))] = (P[o], Q[o], R[o], Jpq[o])
-    return out
 
 
 def _expansions(ms, sixj, twoJ, P, Q, R, Jpq):
@@ -144,17 +79,43 @@ def _expansions(ms, sixj, twoJ, P, Q, R, Jpq):
     return cat(st_l), cat(I1_l), cat(I2_l), cat(I3_l), cat(J_l), cat(c_l)
 
 
-def _channel_energy(ms, tab, X, Y, lt, sixj, twoJ, bra_states, ket_states, e1, by_pt):
-    """E_T contribution of one three-body channel."""
+def by_parity_tz(ms):
+    """Orbits grouped by (parity, Tz), for the orbit a of comm223."""
+    key = ("orbits_by_parity_tz",)
+    if key not in ms.cache:
+        groups = [[i for i in range(ms.norbits) if ms.l[i] % 2 == p and ms.tz2[i] == t] for p in (0, 1) for t in (-1, 1)]
+        ms.cache[key] = {"orbits": config.to_index(np.array([i for g in groups for i in g], dtype=np.int64)),
+                         "count": config.to_index(np.array([len(g) for g in groups], dtype=np.int64)),
+                         "start": config.to_index(np.cumsum([0] + [len(g) for g in groups[:-1]]).astype(np.int64))}
+    return ms.cache[key]
+
+
+def w_block(ms, X, Y, sixj, twoJ, bra_states, ket_states):
+    """<bra| [X2, Y2]_3b |ket> (comm223ss) for the given kets of one three-body channel, as an nb x nk tensor."""
+    nb, nk = len(bra_states[0]), len(ket_states[0])
+    z = torch.zeros(nb * nk, dtype=config.DTYPE, device=config.device)
+    for x6a, r3a, w, dst in w_block_terms(ms, X.layout, sixj, twoJ, bra_states, ket_states):
+        xd, yd = X.two.data, Y.two.data
+        z.index_add_(0, dst, w * (gather(xd, x6a) * gather(yd, r3a) - gather(yd, x6a) * gather(xd, r3a)))
+    return z.view(nb, nk)
+
+
+def w_block_terms(ms, layout, sixj, twoJ, bra_states, ket_states, keep=None):
+    """The terms of w_block, independent of the operator values: chunks of (x6a, r3a, w, dst) with
+    W[dst] += w (X[x6a] Y[r3a] - Y[x6a] X[r3a]), dst = ibra * nk + iket.  ``keep(ibra, iket)`` (torch) restricts
+    the elements (e.g. to a triangle)."""
+    tab = get_tables(ms)
+    lt = get_layout_tables(layout)
+    by_pt = by_parity_tz(ms)
     P, Q, R, Jpq = bra_states
     Pk, Qk, Rk, Jk = ket_states
     nb, nk = len(P), len(Pk)
     if nb == 0 or nk == 0:
-        return 0.0
+        return
     eb = _expansions(ms, sixj, twoJ, P, Q, R, Jpq)
     ek = _expansions(ms, sixj, twoJ, Pk, Qk, Rk, Jk)
     if len(eb[0]) == 0 or len(ek[0]) == 0:
-        return 0.0
+        return
     dev = config.device
     N = ms.norbits
     ti = config.to_index
@@ -172,8 +133,6 @@ def _channel_energy(ms, tab, X, Y, lt, sixj, twoJ, bra_states, ket_states, e1, b
     iJ = (twoJ - 1) // 2
     hat_b = torch.sqrt(2.0 * bJ + 1)
     hat_k = torch.sqrt(2.0 * kJ + 1)
-    z = torch.zeros(nb * nk, dtype=config.DTYPE, device=dev)
-    xd, yd = X.two.data, Y.two.data
     nEk = len(sk)
     per_bra = max(1, PAIR_CHUNK // max(1, nEk * 4))
     for s0 in range(0, len(sb), per_bra):
@@ -185,6 +144,8 @@ def _channel_energy(ms, tab, X, Y, lt, sixj, twoJ, bra_states, ket_states, e1, b
         pa = (gather(par_a, ib) + gather(tab.l, gather(k6, ik))) % 2
         ta = gather(tz_a12, ib) - gather(tab.tz2, gather(k6, ik))
         ok = (ta == -1) | (ta == 1)
+        if keep is not None:
+            ok &= keep(gather(sb, ib), gather(sk, ik))
         ib, ik, pa, ta = ib[ok], ik[ok], pa[ok], ta[ok]
         grp = pa * 2 + (ta + 1) // 2
         cnt = by_pt["count"][grp]
@@ -212,9 +173,16 @@ def _channel_energy(ms, tab, X, Y, lt, sixj, twoJ, bra_states, ket_states, e1, b
         ph = ph * torch.where(I6 == a, SQRT2, 1.0) * torch.where(I3 == a, SQRT2, 1.0)
         s6 = sixj.t[sixj.index(tab.jidx[I6], tab.jidx[a], J1p, tab.jidx[I3], iJ, J2p)]
         w = gather(bc, ib) * gather(kc, ik) * gather(hat_b, ib) * gather(hat_k, ik) * s6 * ph
-        val = w * (gather(xd, x6a) * gather(yd, r3a) - gather(yd, x6a) * gather(xd, r3a))
-        z.index_add_(0, gather(sb, ib) * nk + gather(sk, ik), val)
-    z = z.view(nb, nk)
+        yield x6a, r3a, w, gather(sb, ib) * nk + gather(sk, ik)
+
+
+def _channel_energy(ms, X, Y, sixj, twoJ, bra_states, ket_states, e1):
+    """E_T contribution of one three-body channel."""
+    P, Q, R, Jpq = bra_states
+    Pk, Qk, Rk, Jk = ket_states
+    if len(P) == 0 or len(Pk) == 0:
+        return 0.0
+    z = w_block(ms, X, Y, sixj, twoJ, bra_states, ket_states)
     occ = ms.occ
 
     def props(Pa, Qa, Ra):
@@ -252,8 +220,6 @@ def perturbative_triples(X, Y, e1, e3max=None):
     ms = X.ms
     e3max = 3 * ms.emax if e3max is None else e3max
     with config.profiler.time("PerturbativeTriples"):
-        tab = get_tables(ms)
-        lt = get_layout_tables(X.layout)
         if isinstance(e1, torch.Tensor):
             e1 = e1.cpu().numpy()
         e1 = np.asarray(e1, dtype=np.float64)
@@ -264,12 +230,6 @@ def perturbative_triples(X, Y, e1, e3max=None):
             return 0.0
         twoJ_max = max(k[0] for k in states)
         sixj = _SixJHalf(ms, twoJ_max)
-        sixj.t_np = sixj.t.cpu().numpy()
-        # orbits grouped by (parity, Tz) for the orbit a
-        groups = [[i for i in range(ms.norbits) if ms.l[i] % 2 == p and ms.tz2[i] == t] for p in (0, 1) for t in (-1, 1)]
-        by_pt = {"orbits": config.to_index(np.array([i for g in groups for i in g], dtype=np.int64)),
-                 "count": config.to_index(np.array([len(g) for g in groups], dtype=np.int64)),
-                 "start": config.to_index(np.cumsum([0] + [len(g) for g in groups[:-1]]).astype(np.int64))}
         occ = ms.occ
         E = 0.0
         for (twoJ, par, tz), (P, Q, R, Jpq) in states.items():
@@ -279,6 +239,6 @@ def perturbative_triples(X, Y, e1, e3max=None):
             ket = u3 > 1e-8
             if not bra.any() or not ket.any():
                 continue
-            E += _channel_energy(ms, tab, X, Y, lt, sixj, twoJ, (P[bra], Q[bra], R[bra], Jpq[bra]),
-                                 (P[ket], Q[ket], R[ket], Jpq[ket]), e1, by_pt)
+            E += _channel_energy(ms, X, Y, sixj, twoJ, (P[bra], Q[bra], R[bra], Jpq[bra]),
+                                 (P[ket], Q[ket], R[ket], Jpq[ket]), e1)
         return E

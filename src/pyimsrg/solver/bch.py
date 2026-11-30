@@ -49,6 +49,9 @@ def bch_transform(op_in, omega):
             out.particle_rank = 2
         if out.rank_J == 0 and (out.rank_T != 0 or out.parity != 0) and not out.reduced:
             out.make_reduced()
+        from ..commutator import imsrg3
+        if imsrg3.use_imsrg3 and out.three is None:        # IMSRG(3) works with pn three-body storage
+            out.allocate_three()
         if nx > bch_transform_threshold:
             fact = _factorized_on(use_factorized_correction)
             nested = out.copy() if fact else out     # ``out`` is updated in place below

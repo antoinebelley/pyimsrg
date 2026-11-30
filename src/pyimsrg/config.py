@@ -70,6 +70,12 @@ class Profiler:
                 torch.cuda.synchronize()
             self.timer[label] += time.time() - t
 
+    def reset(self):
+        """Start afresh (each run of the driver is a new imsrg++ process)."""
+        self.timer.clear()
+        self.counter.clear()
+        self.t0 = time.time()
+
     def report(self):
         total = time.time() - self.t0
         lines = ["===================== COUNTERS ====================="]
