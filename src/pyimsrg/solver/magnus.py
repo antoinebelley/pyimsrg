@@ -8,6 +8,7 @@ import torch
 from .. import config
 from .. import devices
 from ..config import log
+from . import bch
 from .bch import bch_product, bch_transform
 from .generator import Generator
 
@@ -161,6 +162,10 @@ class IMSRGSolver:
         self.max_omega_written = 500
         self.flowfile = ""
         self.hunter_gatherer = False
+        # split-Omega IMSRG(3f2) (bch.use_cross_terms): (Omega_b, F_b, ||Omega_b|| ||F_b||) of H for the completed
+        # Omegas, and F of the last transformation of H (it becomes F_b when its Omega is completed)
+        self.cross_pairs = []
+        self._F_last = None
         self.istep = 0
         self.t_start = time.time()
         self.Elast = H.zero
@@ -198,8 +203,18 @@ class IMSRGSolver:
         self.generator.set_denominator_partitioning(dp)
 
     # ------------------------------------------------------------ omega bookkeeping
+    def _keep_pair(self, pairs, omega, F):
+        """Append (Omega, F, ||Omega|| ||F||) to ``pairs``, both kept off the compute device when possible."""
+        pairs.append((devices.stash(omega), devices.stash(F), omega.norm() * F.norm()))
+
     def new_omega(self):
         self.H_saved = self.H_s
+        if bch.cross_terms_on():
+            if self._F_last is None:
+                raise RuntimeError("split-Omega cross terms: no F for the completed Omega")
+            self._keep_pair(self.cross_pairs, self.omegas[-1], self._F_last)
+            self._F_last = None
+            log(f"split-Omega IMSRG(3f2): {len(self.cross_pairs)} (Omega, F) pairs carried")
         log(f"pushing back another Omega. Omega.size = {len(self.omegas)}")
         if self.scratch:
             fname = _omega_filename(self.scratch, self.n_omega_written)
@@ -230,8 +245,14 @@ class IMSRGSolver:
             self.omegas[-2] = bch_product(hunter, self.omegas[-2])
         hunter.erase()
         H = self.H_0
-        for om in self.omegas[:-1]:
-            H = bch_transform(H, om)
+        if bch.cross_terms_on():          # the gathered Omega and its F: the pair of the hunter's transformations
+            self.cross_pairs = []
+            for om in self.omegas[:-1]:
+                H, F = bch_transform(H, om, carried=self.cross_pairs, want_F=True)
+                self._keep_pair(self.cross_pairs, om, F)
+        else:
+            for om in self.omegas[:-1]:
+                H = bch_transform(H, om)
         self.H_saved = H
 
     def cleanup_scratch(self):
@@ -289,7 +310,12 @@ class IMSRGSolver:
             self.eta *= self.ds
             self.omegas[-1] = bch_product(self.eta, self.omegas[-1])
             devices.park(self.eta)         # (with storage devices) not needed until the next generator update
-            if len(self.omegas) + self.n_omega_written < 2:
+            if bch.cross_terms_on():      # split-Omega IMSRG(3f2): carry the pairs of the completed Omegas
+                first = len(self.omegas) + self.n_omega_written < 2
+                self.H_s, self._F_last = bch_transform(self.H_0 if first else self.H_saved, self.omegas[-1],
+                                                       carried=None if first else self.cross_pairs, want_F=True)
+                devices.stash(self._F_last)
+            elif len(self.omegas) + self.n_omega_written < 2:
                 self.H_s = bch_transform(self.H_0, self.omegas[-1])
             else:
                 self.H_s = bch_transform(self.H_saved, self.omegas[-1])
@@ -306,14 +332,24 @@ class IMSRGSolver:
         """e^Omega O e^-Omega with all Omegas (scratch files first, then in memory); op is not modified."""
         devices.park(self.eta)     # (with storage devices) only a template for the Omegas read back from scratch
         out = op                   # bch_transform works on a copy (in the storage pool when there is one)
+        cross = bch.cross_terms_on()
+        pairs = []                 # split-Omega IMSRG(3f2): (Omega_b, F_b) of this operator
+
+        def step(out, omega):
+            if not cross:
+                return bch_transform(out, omega)
+            res, F = bch_transform(out, omega, carried=pairs, want_F=True)
+            self._keep_pair(pairs, omega, F)
+            return res
         for i in range(self.n_omega_written):
             omega = self.eta.copy()
             load_operator_into(omega, _omega_filename(self.scratch, i))
             log(f"Transforming using {_omega_filename(self.scratch, i)}")
-            out = bch_transform(out, omega)
+            out = step(out, omega)
             del omega
         for om in self.omegas:
-            out = bch_transform(out, om)
+            out = step(out, om)
+        del pairs
         if out is op:
             out = op.copy()
         if out.particle_rank == 1:

@@ -178,6 +178,26 @@ def unpark(op):
     return op
 
 
+def stash(op):
+    """Move op (in place) where it can wait until it is used again: a storage device with room, else the compute
+    device if it has room, else host memory (GPU runs; nothing happens on a CPU run or for a three-body operator)."""
+    if op is None or op.three is not None or config.device.type == "cpu":
+        return op
+    _ensure()
+    nbytes = op.two.data.numel() * op.two.data.element_size()
+    best = max(storage, key=_free) if storage else None
+    if best is not None and (force_storage or _free(best) >= nbytes + margin):
+        dev = best
+    elif _free(config.device) >= nbytes + reserve:
+        dev = config.device
+    else:
+        dev = torch.device("cpu")
+    if op.two.data.device != dev or op.one.device != dev:
+        op.one = op.one.to(dev)
+        op.two.data = op.two.data.to(dev)
+    return op
+
+
 def park(op):
     """Move op (in place) to a storage device; nothing happens without storage or for a three-body operator."""
     if not parking() or op.three is not None:

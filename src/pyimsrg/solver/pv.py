@@ -274,6 +274,9 @@ class IMSRGSolverPV(IMSRGSolver):
 
     # ------------------------------------------------------------ solve
     def solve(self):
+        from . import bch
+        if bch.cross_terms_on():
+            raise NotImplementedError("split-Omega IMSRG(3f2) cross terms are not implemented for the PV-IMSRG flow")
         if self.method in ("magnus", "magnus_euler"):
             self.solve_magnus_euler()
         elif self.method in ("flow", "flow_RK4", "RK4", "rk4", "flow_rk4"):

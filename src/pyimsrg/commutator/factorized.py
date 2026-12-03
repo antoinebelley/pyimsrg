@@ -7,6 +7,9 @@ the diagrams factorize into one-body ("chi1b", fast) or two-body ("chi2b", slow)
     comm223_231(Eta, Gamma, Z):  Z_1b += [Eta, [Eta, Gamma]_3b]_1b
     comm223_232(Eta, Gamma, Z):  Z_2b += [Eta, [Eta, Gamma]_3b]_2b
 
+With ``inner=B`` (not in imsrg++) they give [Eta, [B, Gamma]_3b]: the cross terms of split-Omega IMSRG(3f2)
+(solver/bch.py); ROLES assigns the outer and inner operator to the two Eta factors of each term.
+
 As in imsrg++, the hermiticity used for Z is that of Gamma (Eta anti-hermitian) and the module switches
 ``use_1b_intermediates`` / ``use_2b_intermediates`` select the topologies.  A tensor (or parity-changing) Gamma
 goes to commutator/factorized_tensor.py (not in imsrg++; checked against its nested IMSRG(3) tensor commutators).
@@ -83,44 +86,6 @@ def _check(Eta, Gamma, Z):
     for op in (Eta, Gamma, Z):
         if not op.is_scalar:
             raise NotImplementedError("Factorized double commutators are implemented for scalar operators only")
-
-
-# ----------------------------------------------------------------------------- [Eta,[Eta,Gamma]_3b]_1b
-
-def comm223_231_chi1b(Eta, Gamma, Z):
-    """Diagrams I (goose tank) and III of the one-body part, with one-body intermediates."""
-    ms = Z.ms
-    hEta, hZ = _sign(Eta), _sign(Gamma)
-    lay = Eta.layout
-    K_diag = get_contraction12(lay, (0, 0), "diag")
-    K = get_contraction12(lay, (0, 0), (0, 0))
-    n = ms.occ
-
-    # Diagram I: Chi_a(d,e) = 1/(2j_d+1) sum_b sum_J [2 (Eta_nnnn Eta + h.c.)]^J(bd,be) (2J+1),
-    # Eta_nnnn(x,y) = (P_x Q_y - Q_x P_y) Eta(x,y)
-    Y = torch.zeros_like(Eta.two.data)
-    for ib, (chb, chk) in enumerate(lay.blocks):
-        tbc = ms.channels[chb]
-        E = Eta.two.block(ib)
-        P, Q = _pair_weights(ms, tbc)
-        Ennnn = P[:, None] * E * Q[None, :] - Q[:, None] * E * P[None, :]
-        tmp = 2 * (Ennnn @ E)
-        off = lay.offsets[ib]
-        Y[off:off + E.numel()] = (tmp + tmp.T).reshape(-1)
-    chi_a = K_diag(Y, _diag(np.ones(ms.norbits)))
-    # Z_pq += 1/2 sum_de Chi_a(d,e) sum_J (2J+1)/(2j_p+1) Gamma^J(ep,dq)
-    _add_one_body_lower(Z, 0.5 * K(Gamma.two.data, chi_a.T, herm_y=Gamma.herm), hZ)
-    if use_goose_tank_only_1b:
-        return
-
-    # Diagram III: Chi_b(d,e) = 1/(2j_d+1) sum_J (2J+1) sum_a sum_bc (nbar_a nbar_e n_b n_c - nbar_b nbar_c n_a n_e)
-    #                           Eta^J(bc,ae) Gamma^J(ad,bc)
-    M1, M2 = _products(Gamma, Eta, (_w2P, _w2Q))
-    nbar = 1 - n
-    chi_b = (K_diag(M1, _diag(nbar)) * config.to_device(nbar)[None, :]
-             - K_diag(M2, _diag(n)) * config.to_device(n)[None, :])
-    M = chi_b.T + hEta * hZ * chi_b
-    _add_one_body_lower(Z, 0.5 * K(Eta.two.data, M, herm_y=Eta.herm), hZ)
 
 
 # ----------------------------------------------------------------------------- full Pandya transforms
@@ -258,48 +223,8 @@ def _gather231(ms, fp):
     return ms.cache["gather231"]
 
 
-def comm223_231_chi2b(Eta, Gamma, Z):
-    """Diagrams IIa-IId of the one-body part, with two-body intermediates."""
-    ms = Z.ms
-    hGamma = _sign(Gamma)
-    hZ = hGamma
-    lay = Eta.layout
-    K_diag = get_contraction12(lay, (0, 0), "diag")
 
-    # IIb and IId: Chi = Eta (Eta o F) Gamma + hGamma (...)^T per channel, F(x,y) = P_x Q_y - Q_x P_y;
-    # z_pq = 1/4 * 1/(2j_p+1) sum_c sum_J 4 (2J+1) Chi^J(cp, cq)
-    Y = torch.zeros_like(Eta.two.data)
-    for ib, (chb, chk) in enumerate(lay.blocks):
-        tbc = ms.channels[chb]
-        E = Eta.two.block(ib)
-        P, Q = _pair_weights(ms, tbc)
-        F = P[:, None] * Q[None, :] - Q[:, None] * P[None, :]
-        chi = (E @ (E * F)) @ Gamma.two.get_block(chb, chk)
-        off = lay.offsets[ib]
-        Y[off:off + E.numel()] = (chi + hGamma * chi.T).reshape(-1)
-    _add_one_body_lower(Z, K_diag(Y, _diag(np.ones(ms.norbits))), hZ)
-    del Y
-
-    # IIa and IIc: cross-coupled products EEG = (2J+1) Etabar[:n] (Etabar o O) Gammabar per CC channel
-    fp = _full_pandya(ms)
-    XB = pandya_full(Eta, fp)
-    YB = pandya_full(Gamma, fp)
-    eeg = dv.zeros(fp.size // 2)
-    for ch, off, n, J in fp.channels:
-        Xb = dv.here(XB[off:off + 4 * n * n]).view(2 * n, 2 * n)
-        Yb = dv.here(YB[off:off + 4 * n * n]).view(2 * n, 2 * n)
-        A, B = _cc_ph_weights(ms, fp, ch)
-        O = A[:, None] * B[None, :] - B[:, None] * A[None, :]
-        EE = (2 * J + 1) * (Xb[:n] @ (Xb * O))
-        dv.store(eeg[off // 2:off // 2 + 2 * n * n], (EE @ Yb).reshape(-1))
-    del XB, YB
-    g = _gather231(ms, fp)
-    vals = (g.c0 + hGamma * g.ch) * g.inv * dv.take(eeg, g.flat)
-    dZ = torch.zeros(g.N * g.N, dtype=config.DTYPE, device=config.device).index_add_(0, g.target, vals)
-    _add_one_body_lower(Z, dZ.view(g.N, g.N), hZ)
-
-
-# ----------------------------------------------------------------------------- [Eta,[Eta,Gamma]_3b]_2b
+# ----------------------------------------------------------------------------- two-body helpers
 
 def _add_two_body_upper(Z, ib, D):
     """Z2 block += D for the upper triangle (ket >= bra) and its mirror with the hermiticity of Z (AddToTBME)."""
@@ -308,42 +233,6 @@ def _add_two_body_upper(Z, ib, D):
     blk += U
     if Z.herm != 0:
         blk += Z.herm * torch.triu(D, diagonal=1).T
-
-
-def comm223_232_chi1b(Eta, Gamma, Z):
-    """Diagrams Ia, Ib, IVa, IVb of the two-body part, with the one-body intermediates CHI_I and CHI_II."""
-    ms = Z.ms
-    hEta, hZ = _sign(Eta), _sign(Gamma)
-    lay = Eta.layout
-    K_diag = get_contraction12(lay, (0, 0), "diag")
-    n = ms.occ
-    nbar = 1 - n
-    # CHI_I(p,q)  = 1/2 sum_J (2J+1)/(2j_q+1) [ sum_a nbar_a sum_ij n_i n_j Eta(ap,ij) Eta(ij,aq)
-    #                                          + sum_i n_i sum_ab nbar_a nbar_b Eta(ip,ab) Eta(ab,iq) ]
-    # CHI_II: the same with Gamma(ap,ij), Gamma(ip,ab) in place of the first Eta
-    EP, EQ = _products(Eta, Eta, (_w2P, _w2Q))
-    GP, GQ = _products(Gamma, Eta, (_w2P, _w2Q))
-    chi_I = 0.5 * (K_diag(EP, _diag(nbar)) + K_diag(EQ, _diag(n)))
-    chi_II = 0.5 * (K_diag(GP, _diag(nbar)) + K_diag(GQ, _diag(n)))
-    del EP, EQ, GP, GQ
-
-    # Z_pqrs += sum_b [CHI_I(p,b) G_bqrs + CHI_I(q,b) G_pbrs + G_pqbs CHI_I(b,r) + G_pqrb CHI_I(b,s)]
-    #         - hEta hZ [CHI_II(b,p) E_bqrs + CHI_II(b,q) E_pbrs] - [E_pqbs CHI_II(b,r) + E_pqrb CHI_II(b,s)]
-    # With T(X) the lifted one-body operator (W = Y2 T(X): W_{:,rs} = sum_b Y_{:,bs} X_br + Y_{:,rb} X_bs):
-    # Z2 += T(CHI_I^T)^T G + G T(CHI_I) - hEta hZ T(CHI_II)^T E - E T(CHI_II)
-    L = _lifted(ms)
-    for ib, (chb, chk) in enumerate(Z.layout.blocks):
-        if chb not in L.per_channel:
-            continue
-        G = Gamma.two.get_block(chb, chk)
-        E = Eta.two.get_block(chb, chk)
-        TI_t = L.matrix_T(chb, chi_I)            # T(CHI_I)^T
-        TIT_t = L.matrix_T(chb, chi_I.T.contiguous())
-        TII_t = L.matrix_T(chb, chi_II)
-        D = torch.sparse.mm(TIT_t, G) + torch.sparse.mm(TI_t, G.T.contiguous()).T
-        D -= hEta * hZ * torch.sparse.mm(TII_t, E)
-        D -= torch.sparse.mm(TII_t, E.T.contiguous()).T
-        _add_two_body_upper(Z, ib, D)
 
 
 # ----------------------------------------------------------------------------- comm223_232 with 2b intermediates
@@ -560,105 +449,350 @@ def _std_doubled_op(X):
     return out
 
 
-def comm223_232_chi2b(Eta, Gamma, Z):
+# ----------------------------------------------------------------------------- roles of the two Eta factors
+#
+# The kernels evaluate [A, [B, Gamma]_3b] with A = Eta (outer) and B = ``inner`` (default: Eta, the IMSRG(3f2)
+# term of one Omega; split-Omega IMSRG(3f2) also needs the cross terms [Omega_a, [Omega_b, F_b]_3b]).  Every term
+# contains two Eta factors, (first, second) as written in the kernels below; ROLES[term] is the weight of the
+# assignment (first, second) = (A, B), 1 - ROLES[term] that of (B, A).  With B = A these are the imsrg++ kernels.
+# The roles were fitted against [A, comm223ss(B, Gamma)]_{1b,2b} with explicit three-body intermediates (exact,
+# all 0 or 1; tests/test_factorized_cross.py): where an intermediate contains Gamma, its Eta is the outer A.
+ROLES = {
+    # one-body part, 1b intermediates: goose tank Chi_a = A_nnnn B (+ transpose); Chi_b from Gamma and A
+    "231_I": 1.0, "231_I_T": 1.0, "231_III": 1.0, "231_III_T": 1.0,
+    # one-body part, 2b intermediates: B (A o F) Gamma and Bbar (Abar o O) Gammabar
+    "231_IIb": 0.0, "231_IId": 0.0, "231_IIa": 0.0, "231_IIc": 0.0,
+    # two-body part, 1b intermediates: CHI_I = A B (left lift), B A (right lift); CHI_II from Gamma and A
+    "232_I_PL": 1.0, "232_I_PR": 0.0, "232_I_QL": 1.0, "232_I_QR": 0.0,
+    "232_II_PL": 1.0, "232_II_PR": 1.0, "232_II_QL": 1.0, "232_II_QR": 1.0,
+    # two-body part, 2b intermediates: III and IV from B and A; VI, VI2, V, VII from Gamma and A
+    "232_P3": 0.0, "232_P3T": 0.0, "232_R3a": 0.0, "232_R3b": 0.0, "232_P6": 1.0, "232_P62": 1.0,
+    "232_RVa": 1.0, "232_RVb": 1.0, "232_IVa": 0.0, "232_IVb": 0.0, "232_VIIa": 1.0, "232_VIIb": 1.0,
+}
+
+
+def _groups(A, B, terms, roles=None):
+    """[(first, second, {term: weight})]: the assignments of (A, B) to the two Eta factors of ``terms``."""
+    if B is None or B is A:
+        return [(A, A, {t: 1.0 for t in terms})]
+    roles = ROLES if roles is None else roles
+    g = {}
+    for t in terms:
+        a = roles[t]
+        if a != 0.0:
+            g.setdefault("AB", {})[t] = a
+        if a != 1.0:
+            g.setdefault("BA", {})[t] = 1.0 - a
+    return [((A, B) if k == "AB" else (B, A)) + (w,) for k, w in g.items()]
+
+
+# ----------------------------------------------------------------------------- [Eta,[Eta,Gamma]_3b]_1b
+
+def comm223_231_chi1b(Eta, Gamma, Z, inner=None):
+    """Diagrams I (goose tank) and III of the one-body part, with one-body intermediates."""
+    ms = Z.ms
+    hEta, hZ = _sign(Eta), _sign(Gamma)
+    lay = Eta.layout
+    K_diag = get_contraction12(lay, (0, 0), "diag")
+    K = get_contraction12(lay, (0, 0), (0, 0))
+    n = ms.occ
+
+    # Diagram I: Chi_a(d,e) = 1/(2j_d+1) sum_b sum_J [2 (Eta_nnnn Eta + h.c.)]^J(bd,be) (2J+1),
+    # Eta_nnnn(x,y) = (P_x Q_y - Q_x P_y) Eta(x,y)
+    Y = torch.zeros_like(Eta.two.data)
+    for X, W, wt in _groups(Eta, inner, ("231_I", "231_I_T")):
+        a, b = wt.get("231_I", 0.0), wt.get("231_I_T", 0.0)
+        for ib, (chb, chk) in enumerate(lay.blocks):
+            tbc = ms.channels[chb]
+            E1, E2 = X.two.block(ib), W.two.block(ib)
+            P, Q = _pair_weights(ms, tbc)
+            Ennnn = P[:, None] * E1 * Q[None, :] - Q[:, None] * E1 * P[None, :]
+            tmp = 2 * (Ennnn @ E2)
+            off = lay.offsets[ib]
+            Y[off:off + E1.numel()] += (a * tmp + b * tmp.T).reshape(-1)
+    chi_a = K_diag(Y, _diag(np.ones(ms.norbits)))
+    # Z_pq += 1/2 sum_de Chi_a(d,e) sum_J (2J+1)/(2j_p+1) Gamma^J(ep,dq)
+    _add_one_body_lower(Z, 0.5 * K(Gamma.two.data, chi_a.T, herm_y=Gamma.herm), hZ)
+    if use_goose_tank_only_1b:
+        return
+
+    # Diagram III: Chi_b(d,e) = 1/(2j_d+1) sum_J (2J+1) sum_a sum_bc (nbar_a nbar_e n_b n_c - nbar_b nbar_c n_a n_e)
+    #                           Eta^J(bc,ae) Gamma^J(ad,bc)
+    nbar = 1 - n
+    for X, W, wt in _groups(Eta, inner, ("231_III_T", "231_III")):
+        M1, M2 = _products(Gamma, X, (_w2P, _w2Q))
+        chi_b = (K_diag(M1, _diag(nbar)) * config.to_device(nbar)[None, :]
+                 - K_diag(M2, _diag(n)) * config.to_device(n)[None, :])
+        M = wt.get("231_III_T", 0.0) * chi_b.T + wt.get("231_III", 0.0) * hEta * hZ * chi_b
+        _add_one_body_lower(Z, 0.5 * K(W.two.data, M, herm_y=W.herm), hZ)
+
+
+def comm223_231_chi2b(Eta, Gamma, Z, inner=None):
+    """Diagrams IIa-IId of the one-body part, with two-body intermediates."""
+    ms = Z.ms
+    hGamma = _sign(Gamma)
+    hZ = hGamma
+    lay = Eta.layout
+    K_diag = get_contraction12(lay, (0, 0), "diag")
+
+    # IIb and IId: Chi = Eta (Eta o F) Gamma + hGamma (...)^T per channel, F(x,y) = P_x Q_y - Q_x P_y;
+    # z_pq = 1/4 * 1/(2j_p+1) sum_c sum_J 4 (2J+1) Chi^J(cp, cq)
+    Y = torch.zeros_like(Eta.two.data)
+    for X, W, wt in _groups(Eta, inner, ("231_IIb", "231_IId")):
+        a, b = wt.get("231_IIb", 0.0), wt.get("231_IId", 0.0)
+        for ib, (chb, chk) in enumerate(lay.blocks):
+            tbc = ms.channels[chb]
+            E1, E2 = X.two.block(ib), W.two.block(ib)
+            P, Q = _pair_weights(ms, tbc)
+            F = P[:, None] * Q[None, :] - Q[:, None] * P[None, :]
+            chi = (E1 @ (E2 * F)) @ Gamma.two.get_block(chb, chk)
+            off = lay.offsets[ib]
+            Y[off:off + E1.numel()] += (a * chi + b * hGamma * chi.T).reshape(-1)
+    _add_one_body_lower(Z, K_diag(Y, _diag(np.ones(ms.norbits))), hZ)
+    del Y
+
+    # IIa and IIc: cross-coupled products EEG = (2J+1) Etabar[:n] (Etabar o O) Gammabar per CC channel
+    fp = _full_pandya(ms)
+    cc = {id(Eta): pandya_full(Eta, fp)}
+    if inner is not None and inner is not Eta:
+        cc[id(inner)] = pandya_full(inner, fp)
+    YB = pandya_full(Gamma, fp)
+    g = _gather231(ms, fp)
+    half = g.flat.numel() // 2
+    for X, W, wt in _groups(Eta, inner, ("231_IIa", "231_IIc")):
+        XB, WB = cc[id(X)], cc[id(W)]
+        eeg = dv.zeros(fp.size // 2)
+        for ch, off, n, J in fp.channels:
+            Xb = dv.here(XB[off:off + 4 * n * n]).view(2 * n, 2 * n)
+            Wb = Xb if WB is XB else dv.here(WB[off:off + 4 * n * n]).view(2 * n, 2 * n)
+            Yb = dv.here(YB[off:off + 4 * n * n]).view(2 * n, 2 * n)
+            A, B = _cc_ph_weights(ms, fp, ch)
+            O = A[:, None] * B[None, :] - B[:, None] * A[None, :]
+            EE = (2 * J + 1) * (Xb[:n] @ (Wb * O))
+            dv.store(eeg[off // 2:off // 2 + 2 * n * n], (EE @ Yb).reshape(-1))
+        w = torch.cat([torch.full((half,), wt.get("231_IIa", 0.0), dtype=config.DTYPE, device=config.device),
+                       torch.full((g.flat.numel() - half,), wt.get("231_IIc", 0.0), dtype=config.DTYPE,
+                                  device=config.device)])
+        vals = w * (g.c0 + hGamma * g.ch) * g.inv * dv.take(eeg, g.flat)
+        del eeg
+        dZ = torch.zeros(g.N * g.N, dtype=config.DTYPE, device=config.device).index_add_(0, g.target, vals)
+        _add_one_body_lower(Z, dZ.view(g.N, g.N), hZ)
+    del cc, YB
+
+
+def comm223_232_chi1b(Eta, Gamma, Z, inner=None):
+    """Diagrams Ia, Ib, IVa, IVb of the two-body part, with the one-body intermediates CHI_I and CHI_II."""
+    ms = Z.ms
+    hEta, hZ = _sign(Eta), _sign(Gamma)
+    lay = Eta.layout
+    K_diag = get_contraction12(lay, (0, 0), "diag")
+    n = ms.occ
+    nbar = 1 - n
+    # CHI_I(p,q)  = 1/2 sum_J (2J+1)/(2j_q+1) [ sum_a nbar_a sum_ij n_i n_j Eta(ap,ij) Eta(ij,aq)
+    #                                          + sum_i n_i sum_ab nbar_a nbar_b Eta(ip,ab) Eta(ab,iq) ]
+    # CHI_II: the same with Gamma(ap,ij), Gamma(ip,ab) in place of the first Eta
+    # Z_pqrs += sum_b [CHI_I(p,b) G_bqrs + CHI_I(q,b) G_pbrs + G_pqbs CHI_I(b,r) + G_pqrb CHI_I(b,s)]
+    #         - hEta hZ [CHI_II(b,p) E_bqrs + CHI_II(b,q) E_pbrs] - [E_pqbs CHI_II(b,r) + E_pqrb CHI_II(b,s)]
+    # With T(X) the lifted one-body operator (W = Y2 T(X): W_{:,rs} = sum_b Y_{:,bs} X_br + Y_{:,rb} X_bs):
+    # Z2 += T(CHI_I^T)^T G + G T(CHI_I) - hEta hZ T(CHI_II)^T E - E T(CHI_II)
+    # (L: left lift, R: right lift; P, Q: the two occupation weights)
+    L = _lifted(ms)
+    chis = []        # (chi for the left lift, chi for the right lift, operator they multiply, sign of the left term)
+    for X, W, wt in _groups(Eta, inner, ("232_I_PL", "232_I_PR", "232_I_QL", "232_I_QR")):
+        EP, EQ = _products(X, W, (_w2P, _w2Q))
+        kp, kq = K_diag(EP, _diag(nbar)), K_diag(EQ, _diag(n))
+        del EP, EQ
+        chis.append((0.5 * (wt.get("232_I_PL", 0.0) * kp + wt.get("232_I_QL", 0.0) * kq),
+                     0.5 * (wt.get("232_I_PR", 0.0) * kp + wt.get("232_I_QR", 0.0) * kq), Gamma, 1.0))
+    for X, W, wt in _groups(Eta, inner, ("232_II_PL", "232_II_PR", "232_II_QL", "232_II_QR")):
+        GP, GQ = _products(Gamma, X, (_w2P, _w2Q))
+        kp, kq = K_diag(GP, _diag(nbar)), K_diag(GQ, _diag(n))
+        del GP, GQ
+        chis.append((0.5 * (wt.get("232_II_PL", 0.0) * kp + wt.get("232_II_QL", 0.0) * kq),
+                     0.5 * (wt.get("232_II_PR", 0.0) * kp + wt.get("232_II_QR", 0.0) * kq), W, None))
+    for ib, (chb, chk) in enumerate(Z.layout.blocks):
+        if chb not in L.per_channel:
+            continue
+        D = None
+        for chiL, chiR, Op, kind in chis:
+            O = Op.two.get_block(chb, chk)
+            if kind is not None:         # CHI_I: T(CHI_I^T)^T G + G T(CHI_I)
+                d = (torch.sparse.mm(L.matrix_T(chb, chiL.T.contiguous()), O)
+                     + torch.sparse.mm(L.matrix_T(chb, chiR), O.T.contiguous()).T)
+            else:                        # CHI_II: - hEta hZ T(CHI_II)^T E - E T(CHI_II)
+                d = (-hEta * hZ * torch.sparse.mm(L.matrix_T(chb, chiL), O)
+                     - torch.sparse.mm(L.matrix_T(chb, chiR), O.T.contiguous()).T)
+            D = d if D is None else D + d
+        _add_two_body_upper(Z, ib, D)
+
+
+def comm223_232_chi2b(Eta, Gamma, Z, inner=None):
     """Two-body part with two-body intermediates (all diagrams), scalar operators.
 
     The large buffers (cross-coupled and doubled) are allocated in the storage pool of devices.py and the CC
-    products are built one at a time just before they are used (at most five CC buffers alive at once)."""
+    products are built one at a time just before they are used."""
     ms = Z.ms
     hE, hG = _sign(Eta), _sign(Gamma)
     fp = _full_pandya(ms)
     lay = Z.layout
+    two = inner is not None and inner is not Eta
 
-    # cross-coupled E, G and the products III = E N, V = G N, VI = G D, VI2 = hE D^T G
-    E = pandya_full(Eta, fp)
+    # cross-coupled E (of A and B), G and the products III = E N, V = G N, VI = G D, VI2 = hE D^T G
+    cc = {id(Eta): pandya_full(Eta, fp)}
+    if two:
+        cc[id(inner)] = pandya_full(inner, fp)
     G = pandya_full(Gamma, fp)
 
-    def cc_product(which):
-        out = dv.zeros_like(E)
+    def cc_product(which, X, W=None):
+        E1 = cc[id(X)]
+        out = dv.zeros_like(G)
         for ch, off, n, J in fp.channels:
             sl = slice(off, off + 4 * n * n)
-            Eb = dv.here(E[sl]).view(2 * n, 2 * n)
+            Eb = dv.here(E1[sl]).view(2 * n, 2 * n)
             A, B, nx, ny = _occ_cc(ms, fp, ch)
-            if which in ("III", "V"):
-                M = Eb * (B[:, None] * nx[None, :] + A[:, None] * (1 - nx)[None, :])        # N
-            else:
-                M = Eb * (A[:, None] * ny[None, :] + B[:, None] * (1 - ny)[None, :])        # D
             if which == "III":
-                val = Eb @ M
+                Wb = Eb if W is X else dv.here(cc[id(W)][sl]).view(2 * n, 2 * n)
+                val = Eb @ (Wb * (B[:, None] * nx[None, :] + A[:, None] * (1 - nx)[None, :]))      # E N
+            elif which == "V":
+                M = Eb * (B[:, None] * nx[None, :] + A[:, None] * (1 - nx)[None, :])                # N
+                val = dv.here(G[sl]).view(2 * n, 2 * n) @ M
             else:
+                M = Eb * (A[:, None] * ny[None, :] + B[:, None] * (1 - ny)[None, :])                # D
                 Gb = dv.here(G[sl]).view(2 * n, 2 * n)
                 val = hE * (M.T @ Gb) if which == "VI2" else Gb @ M
             dv.store(out[sl], val.reshape(-1))
         return out
 
-    # Z += PIII G + G PIII^T - Eta PVI - PVI2 Eta  (PX: antisymmetrized inverse transforms of X)
-    III = cc_product("III")
-    PIII = _std_from_cc(ms, lay, III, _INV, -1.0)
-    # RIII = -sum_K {ja jb J; jc jd K} ph(b,c,K) [III((b,c),(a,d)) + III((a,d),(b,c))]
-    RIII = _cc_from(ms, III, "cc", [(_ALL, (1, 2), (0, 3), (1, 2), -1.0, None), (_ALL, (0, 3), (1, 2), (1, 2), -1.0, None)])
-    del III
-    X = cc_product("VI")
-    PVI = _std_from_cc(ms, lay, X, _INV, -1.0)
-    del X
-    X = cc_product("VI2")
-    PVI2 = _std_from_cc(ms, lay, X, _INV, -1.0)
-    del X
-    for ib, (chb, chk) in enumerate(lay.blocks):
-        sl = slice(lay.offsets[ib], lay.offsets[ib] + lay.shapes[ib][0] * lay.shapes[ib][1])
-        shape = lay.shapes[ib]
-        g, e = Gamma.two.block(ib), Eta.two.block(ib)
-        P3, P6, P62 = (dv.here(x[sl]).view(shape) for x in (PIII, PVI, PVI2))
-        Z.two.block(ib).add_(P3 @ g + g @ P3.T - e @ P6 - P62 @ e)
-    del PIII, PVI, PVI2
+    def blocks(buf):
+        for ib in range(len(lay.blocks)):
+            sl = slice(lay.offsets[ib], lay.offsets[ib] + lay.shapes[ib][0] * lay.shapes[ib][1])
+            yield ib, dv.here(buf[sl]).view(lay.shapes[ib])
 
-    # RV = +sum_K {...} ph(b,c,K) [V((a,d),(b,c)) + hE hG V((b,c),(a,d))];  F = E RV + G RIII, written over RV
-    X = cc_product("V")
-    F = _cc_from(ms, X, "cc", [(_ALL, (0, 3), (1, 2), (1, 2), 1.0, None), (_ALL, (1, 2), (0, 3), (1, 2), hE * hG, None)])
-    del X
-    for ch, off, n, J in fp.channels:
-        sl = slice(off, off + 4 * n * n)
-        Eb, Gb = dv.here(E[sl]).view(2 * n, 2 * n), dv.here(G[sl]).view(2 * n, 2 * n)
-        Rv, R3 = dv.here(F[sl]).view(2 * n, 2 * n), dv.here(RIII[sl]).view(2 * n, 2 * n)
-        dv.store(F[sl], (Eb @ Rv + Gb @ R3).reshape(-1))
-    del RIII
+    # Z += PIII G + G PIII^T - Eta PVI - PVI2 Eta  (PX: antisymmetrized inverse transforms of X)
+    # RIII = -sum_K {ja jb J; jc jd K} ph(b,c,K) [III((b,c),(a,d)) + III((a,d),(b,c))]
+    RIII = None
+    for X, W, wt in _groups(Eta, inner, ("232_P3", "232_P3T", "232_R3a", "232_R3b")):
+        III = cc_product("III", X, W)
+        a, b = wt.get("232_P3", 0.0), wt.get("232_P3T", 0.0)
+        if a or b:
+            PIII = _std_from_cc(ms, lay, III, _INV, -1.0)
+            for ib, P3 in blocks(PIII):
+                g = Gamma.two.block(ib)
+                Z.two.block(ib).add_(a * (P3 @ g) + b * (g @ P3.T))
+            del PIII
+        terms = [t for t in [(_ALL, (1, 2), (0, 3), (1, 2), -wt.get("232_R3a", 0.0), None),
+                             (_ALL, (0, 3), (1, 2), (1, 2), -wt.get("232_R3b", 0.0), None)] if t[4] != 0.0]
+        if terms:
+            R = _cc_from(ms, III, "cc", terms)
+            if RIII is None:
+                RIII = R
+            else:
+                dv.add_into(RIII, R)
+                del R
+        del III
+    for X, W, wt in _groups(Eta, inner, ("232_P6",)):
+        Y = cc_product("VI", X)
+        PVI = _std_from_cc(ms, lay, Y, _INV, -1.0)
+        del Y
+        for ib, P6 in blocks(PVI):
+            Z.two.block(ib).sub_(wt["232_P6"] * (W.two.block(ib) @ P6))
+        del PVI
+    for X, W, wt in _groups(Eta, inner, ("232_P62",)):
+        Y = cc_product("VI2", X)
+        PVI2 = _std_from_cc(ms, lay, Y, _INV, -1.0)
+        del Y
+        for ib, P62 in blocks(PVI2):
+            Z.two.block(ib).sub_(wt["232_P62"] * (P62 @ W.two.block(ib)))
+        del PVI2
+
+    # RV = +sum_K {...} ph(b,c,K) [V((a,d),(b,c)) + hE hG V((b,c),(a,d))];  F = E RV + G RIII
+    F = None
+    for X, W, wt in _groups(Eta, inner, ("232_RVa", "232_RVb")):
+        Y = cc_product("V", X)
+        terms = [t for t in [(_ALL, (0, 3), (1, 2), (1, 2), wt.get("232_RVa", 0.0), None),
+                             (_ALL, (1, 2), (0, 3), (1, 2), hE * hG * wt.get("232_RVb", 0.0), None)] if t[4] != 0.0]
+        RV = _cc_from(ms, Y, "cc", terms)
+        del Y
+        EW = cc[id(W)]
+        for ch, off, n, J in fp.channels:          # E RV, written over RV
+            sl = slice(off, off + 4 * n * n)
+            Rv = dv.here(RV[sl]).view(2 * n, 2 * n)
+            dv.store(RV[sl], (dv.here(EW[sl]).view(2 * n, 2 * n) @ Rv).reshape(-1))
+        if F is None:
+            F = RV
+        else:
+            dv.add_into(F, RV)
+            del RV
+    if RIII is not None:
+        for ch, off, n, J in fp.channels:
+            sl = slice(off, off + 4 * n * n)
+            dv.acc(F[sl], (dv.here(G[sl]).view(2 * n, 2 * n) @ dv.here(RIII[sl]).view(2 * n, 2 * n)).reshape(-1))
+        del RIII
     dv.add_into(Z.two.data, _std_from_cc(ms, lay, F, _MODE1, -1.0, phase_ab=True))
     del F
 
     # standard-channel intermediates IV = EP (EP o C) + (EP (EP o D))^T,  VII = GP (EP o D) + hE (EP o D)^T GP
     dbl = _std_doubled(ms)
-    EP, GP = _std_doubled_op(Eta), _std_doubled_op(Gamma)
-    IV, VII = dv.zeros_like(EP), dv.zeros_like(EP)
-    for ch, off, n, J in dbl.channels:
-        sl = slice(off, off + 4 * n * n)
-        ep, gp = dv.here(EP[sl]).view(2 * n, 2 * n), dv.here(GP[sl]).view(2 * n, 2 * n)
+    sd = {id(Eta): _std_doubled_op(Eta)}
+    if two:
+        sd[id(inner)] = _std_doubled_op(inner)
+    GP = _std_doubled_op(Gamma)
+
+    def occ_dbl(ch):
         tbc = ms.channels[ch]
         x = np.concatenate([tbc.p, tbc.q])
         y = np.concatenate([tbc.q, tbc.p])
         occ = ms.occ
         P = config.to_device(occ[x] * occ[y])
         Q = config.to_device((1 - occ[x]) * (1 - occ[y]))
-        nx, ny = config.to_device(occ[x]), config.to_device(occ[y])
-        C = ep * (Q[:, None] * nx[None, :] + P[:, None] * (1 - nx)[None, :])
-        D = ep * (Q[:, None] * ny[None, :] + P[:, None] * (1 - ny)[None, :])
-        dv.store(IV[sl], (ep @ C + (ep @ D).T).reshape(-1))
-        dv.store(VII[sl], (gp @ D + hE * (D.T @ gp)).reshape(-1))
-    del EP, GP
-    RIV = _cc_from(ms, IV, "std", [(_ALL, (0, 3), (2, 1), None, -1.0, None)])
-    del IV
-    RVII = _cc_from(ms, VII, "std", [(_ALL, (0, 3), (1, 2), (1, 2), 1.0, None)])
-    del VII
-    # F2 = RIV G (over RIV), F3 = RVII E (over RVII)
+        return P, Q, config.to_device(occ[x]), config.to_device(occ[y])
+
+    RIV = None
+    for X, W, wt in _groups(Eta, inner, ("232_IVa", "232_IVb")):
+        a, b = wt.get("232_IVa", 0.0), wt.get("232_IVb", 0.0)
+        IV = dv.zeros_like(GP)
+        for ch, off, n, J in dbl.channels:
+            sl = slice(off, off + 4 * n * n)
+            ep = dv.here(sd[id(X)][sl]).view(2 * n, 2 * n)
+            ew = ep if W is X else dv.here(sd[id(W)][sl]).view(2 * n, 2 * n)
+            P, Q, nx, ny = occ_dbl(ch)
+            C = ew * (Q[:, None] * nx[None, :] + P[:, None] * (1 - nx)[None, :])
+            D = ew * (Q[:, None] * ny[None, :] + P[:, None] * (1 - ny)[None, :])
+            dv.store(IV[sl], (a * (ep @ C) + b * (ep @ D).T).reshape(-1))
+        R = _cc_from(ms, IV, "std", [(_ALL, (0, 3), (2, 1), None, -1.0, None)])
+        del IV
+        if RIV is None:
+            RIV = R
+        else:
+            dv.add_into(RIV, R)
+            del R
+    for X, W, wt in _groups(Eta, inner, ("232_VIIa", "232_VIIb")):
+        a, b = wt.get("232_VIIa", 0.0), wt.get("232_VIIb", 0.0)
+        VII = dv.zeros_like(GP)
+        for ch, off, n, J in dbl.channels:
+            sl = slice(off, off + 4 * n * n)
+            ep = dv.here(sd[id(X)][sl]).view(2 * n, 2 * n)
+            gp = dv.here(GP[sl]).view(2 * n, 2 * n)
+            P, Q, nx, ny = occ_dbl(ch)
+            D = ep * (Q[:, None] * ny[None, :] + P[:, None] * (1 - ny)[None, :])
+            dv.store(VII[sl], (a * (gp @ D) + b * hE * (D.T @ gp)).reshape(-1))
+        RVII = _cc_from(ms, VII, "std", [(_ALL, (0, 3), (1, 2), (1, 2), 1.0, None)])
+        del VII
+        EW = cc[id(W)]
+        for ch, off, n, J in fp.channels:          # F3 = RVII E, written over RVII
+            sl = slice(off, off + 4 * n * n)
+            R7 = dv.here(RVII[sl]).view(2 * n, 2 * n)
+            dv.store(RVII[sl], (R7 @ dv.here(EW[sl]).view(2 * n, 2 * n)).reshape(-1))
+        dv.add_into(Z.two.data, _std_from_cc(ms, lay, RVII, _INV_QP, -0.5, phase_ab=True))
+        del RVII
+    del sd, GP, cc
+    # F2 = RIV G (over RIV)
     for ch, off, n, J in fp.channels:
         sl = slice(off, off + 4 * n * n)
-        Eb, Gb = dv.here(E[sl]).view(2 * n, 2 * n), dv.here(G[sl]).view(2 * n, 2 * n)
-        R4, R7 = dv.here(RIV[sl]).view(2 * n, 2 * n), dv.here(RVII[sl]).view(2 * n, 2 * n)
-        dv.store(RIV[sl], (R4 @ Gb).reshape(-1))
-        dv.store(RVII[sl], (R7 @ Eb).reshape(-1))
-    del E, G
+        R4 = dv.here(RIV[sl]).view(2 * n, 2 * n)
+        dv.store(RIV[sl], (R4 @ dv.here(G[sl]).view(2 * n, 2 * n)).reshape(-1))
+    del G
     dv.add_into(Z.two.data, _std_from_cc(ms, lay, RIV, _INV, -0.5))
-    del RIV
-    dv.add_into(Z.two.data, _std_from_cc(ms, lay, RVII, _INV_QP, -0.5, phase_ab=True))
 
 
 # ----------------------------------------------------------------------------- drivers
@@ -669,55 +803,61 @@ def _not_reduced(op):
     return op
 
 
-def _run_tensor(name, Eta, Gamma, Z):
+def _run_tensor(name, Eta, Gamma, Z, inner=None):
     """Tensor (or parity-changing) Gamma: commutator/factorized_tensor.py, with reduced Gamma and Z."""
     from . import factorized_tensor as FT
-    if not Eta.is_scalar:
+    if not Eta.is_scalar or not (inner is None or inner.is_scalar):
         raise NotImplementedError("Factorized double commutators need a scalar Eta")
     Eta = _not_reduced(Eta)
+    inner = None if inner is None else _not_reduced(inner)
     if not Gamma.reduced:
         Gamma = Gamma.copy().make_reduced()
     z_was_reduced = Z.reduced
     if not z_was_reduced:
         Z.make_reduced()
     if use_1b_intermediates:
-        getattr(FT, name + "_chi1b")(Eta, Gamma, Z)
+        getattr(FT, name + "_chi1b")(Eta, Gamma, Z, inner=inner)
     if use_2b_intermediates:
-        getattr(FT, name + "_chi2b")(Eta, Gamma, Z)
+        getattr(FT, name + "_chi2b")(Eta, Gamma, Z, inner=inner)
     if not z_was_reduced:
         Z.make_not_reduced()
 
 
-def _run(chi1b, chi2b, Eta, Gamma, Z):
+def _run(chi1b, chi2b, Eta, Gamma, Z, inner=None):
     if not (use_1b_intermediates or use_2b_intermediates):
         return              # both topologies switched off: nothing to add (as imsrg++)
-    Eta, Gamma = dv.compute(Eta), dv.compute(Gamma)
+    Eta, Gamma, inner = dv.compute(Eta), dv.compute(Gamma), dv.compute(inner)
+    if inner is not None and _sign(inner) != _sign(Eta):
+        raise ValueError("the outer and inner operators of a factorized double commutator need the same hermiticity")
     if not (Gamma.is_scalar and Z.is_scalar):
-        _run_tensor("comm223_231" if chi1b is comm223_231_chi1b else "comm223_232", Eta, Gamma, Z)
+        _run_tensor("comm223_231" if chi1b is comm223_231_chi1b else "comm223_232", Eta, Gamma, Z, inner)
         return
     _check(Eta, Gamma, Z)
+    if inner is not None:
+        _check(inner, Gamma, Z)
+        inner = _not_reduced(inner)
     Eta, Gamma = _not_reduced(Eta), _not_reduced(Gamma)
     z_was_reduced = Z.reduced
     if z_was_reduced:
         Z.make_not_reduced()
     if use_1b_intermediates:
-        chi1b(Eta, Gamma, Z)
+        chi1b(Eta, Gamma, Z, inner=inner)
     if use_2b_intermediates:
         if chi2b is None:
             raise NotImplementedError("Factorized double commutators with two-body intermediates are not ported yet; "
                                       "set use_2b_intermediates = False")
-        chi2b(Eta, Gamma, Z)
+        chi2b(Eta, Gamma, Z, inner=inner)
     if z_was_reduced:
         Z.make_reduced()
 
 
-def comm223_231(Eta, Gamma, Z):
-    """Z_1b += [Eta, [Eta, Gamma]_3b]_1b (Commutator::FactorizedDoubleCommutator::comm223_231)."""
+def comm223_231(Eta, Gamma, Z, inner=None):
+    """Z_1b += [Eta, [inner, Gamma]_3b]_1b, inner = Eta by default (Commutator::FactorizedDoubleCommutator::comm223_231)."""
     with config.profiler.time("comm223_231"):
-        _run(comm223_231_chi1b, comm223_231_chi2b, Eta, Gamma, Z)
+        _run(comm223_231_chi1b, comm223_231_chi2b, Eta, Gamma, Z, inner)
 
 
-def comm223_232(Eta, Gamma, Z):
-    """Z_2b += [Eta, [Eta, Gamma]_3b]_2b (Commutator::FactorizedDoubleCommutator::comm223_232)."""
+def comm223_232(Eta, Gamma, Z, inner=None):
+    """Z_2b += [Eta, [inner, Gamma]_3b]_2b, inner = Eta by default (Commutator::FactorizedDoubleCommutator::comm223_232)."""
     with config.profiler.time("comm223_232"):
-        _run(comm223_232_chi1b, comm223_232_chi2b, Eta, Gamma, Z)
+        _run(comm223_232_chi1b, comm223_232_chi2b, Eta, Gamma, Z, inner)

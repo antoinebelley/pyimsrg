@@ -298,6 +298,36 @@ cross-coupled matrices a T > 0 operator joins channels of different |Tz| (both p
 ~6 s (one-body part) and ~35 s (two-body part) per call, 20-30x the scalar cost: the 9j recouplings are
 done element by element.
 
+#### Split-Omega IMSRG(3f2): cross terms between the Omegas
+
+Without hunter-gatherer, U = e^{Omega_N} ... e^{Omega_1}: each BCH transformation contracts the three-body
+intermediate only with its own Omega, so the double commutators [Omega_a, [Omega_b, H]_3b] with a > b, which a
+single Omega contains, are lost (with a small `omega_norm_max` almost all of the 3f2 correction).  With
+`bch.set_use_cross_terms(True)` (`BCH.SetUseSplitOmegaCrossTerms(True)` in `compat.py`; not in imsrg++) the
+three-body piece left by transformation b, W_b = [Omega_b, F_b]_3b with
+F_b = X + 1/2! [Omega_b, X]' + 1/3! [Omega_b, [Omega_b, X]']' + ... (its nested commutators, ' = with their
+corrections), is contracted by the first commutator of every later transformation a:
+[Omega_a, [Omega_b, F_b]_3b]_{1b,2b} is added to its first nested commutator.  This keeps every term in which a
+three-body intermediate is created by one commutator and contracted by the next, whichever Omegas they belong
+to, as the single-Omega 3f2 does.  W_b is never built: the kernels evaluate [A, [B, Gamma]_3b] with an `inner` B
+(`factorized.comm223_231/232(A, Gamma, Z, inner=B)`, scalar and tensor Gamma).  The solver keeps the pairs
+(Omega_b, F_b) of H during the flow (H(s) sees the cross terms; also the gathered/hunter pair with
+hunter-gatherer) and builds the pairs of each operator during its transformation; they are kept on the storage
+GPUs or in host memory.  `cross_term_threshold` (default 0: all) skips the pairs with
+||Omega_a|| ||Omega_b|| ||F_b|| below it; `bch.cross_term_counts` counts the computed and skipped ones.
+
+Checks (`tests/test_factorized_cross.py`): the kernels equal [A, comm223(B, Gamma)]_{1b,2b} of imsrg++ with
+explicit three-body intermediates to ~1e-15 (scalars, tensors of rank 0-2, both parities, isospin rank 0-2);
+Omega split into k commuting pieces Omega/k gives the single-Omega transformation to rounding (without the
+cross terms (k-1)/k of the leading 3f2 correction is missing); H(s) of a split flow equals the transformation
+of H(0) with all its Omegas.  Cost: N(N-1)/2 cross terms per transformation with N Omegas, and k-1 per flow
+step while Omega_k is the current one.  O16 at emax 2 (omega_norm_max 0.05, 27 Omegas, 1b intermediates): E0
+moves from IMSRG(2) by +0.03 MeV without the cross terms and by +0.56 MeV with them (hunter-gatherer: +0.64 MeV).
+
+```bash
+python scripts/imsrg3f2_operators.py --omega-scheme split --omega-norm-max 0.25 [--cross-threshold 1e-6] ...
+```
+
 ### IMSRG(3)
 
 `IMSRG3=true` (with `e3max`, `imsrg3_n7`, `imsrg3_mp4`, `threebody_threshold`) runs the full IMSRG(3) flow:

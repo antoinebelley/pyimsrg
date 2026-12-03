@@ -843,8 +843,11 @@ Commutator = SimpleNamespace(
         SetUse_1b_Intermediates=_switch(_factorized, "use_1b_intermediates"),
         SetUse_2b_Intermediates=_switch(_factorized, "use_2b_intermediates"),
         SetUse_GooseTank_only_1b=_switch(_factorized, "use_goose_tank_only_1b"),
-        comm223_231=lambda Eta, Gamma, Z: _factorized.comm223_231(Eta.op, Gamma.op, Z.op),
-        comm223_232=lambda Eta, Gamma, Z: _factorized.comm223_232(Eta.op, Gamma.op, Z.op),
+        # inner (not in imsrg++): [Eta, [inner, Gamma]_3b], the cross terms of split-Omega IMSRG(3f2)
+        comm223_231=lambda Eta, Gamma, Z, inner=None: _factorized.comm223_231(
+            Eta.op, Gamma.op, Z.op, inner=None if inner is None else inner.op),
+        comm223_232=lambda Eta, Gamma, Z, inner=None: _factorized.comm223_232(
+            Eta.op, Gamma.op, Z.op, inner=None if inner is None else inner.op),
         comm223_231_chi1b=lambda Eta, Gamma, Z: _factorized.comm223_231_chi1b(Eta.op, Gamma.op, Z.op),
         comm223_232_chi1b=lambda Eta, Gamma, Z: _factorized.comm223_232_chi1b(Eta.op, Gamma.op, Z.op),
     ),
@@ -858,4 +861,7 @@ BCH = SimpleNamespace(
     BCH_ProductPV=lambda X, XPV, Y, YPV: tuple(Operator.wrap(o) for o in bch_product_pv(X.op, XPV.op, Y.op, YPV.op)),
     SetUseFactorizedCorrection=_bch.set_use_factorized_correction,
     SetUseFactorizedCorrectionBCH_product=_switch(_bch, "use_factorized_correction_bch_product"),
+    # not in imsrg++: split-Omega IMSRG(3f2), the cross terms [Omega_a, [Omega_b, F_b]_3b] between the Omegas
+    SetUseSplitOmegaCrossTerms=_bch.set_use_cross_terms,
+    SetSplitOmegaCrossTermThreshold=lambda x: _bch.set_use_cross_terms(_bch.use_cross_terms, x),
 )
