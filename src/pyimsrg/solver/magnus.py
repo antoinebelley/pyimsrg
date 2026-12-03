@@ -6,6 +6,7 @@ import numpy as np
 import torch
 
 from .. import config
+from .. import devices
 from ..config import log
 from .bch import bch_product, bch_transform
 from .generator import Generator
@@ -13,6 +14,7 @@ from .generator import Generator
 
 def mp2_energy(H):
     """Second-order MBPT energy (Operator::GetMP2_Energy)."""
+    H = devices.compute(H)
     ms = H.ms
     f = H.one
     e = torch.diagonal(f)
@@ -50,6 +52,7 @@ def mp3_energy(H):
     As in imsrg++ there are no occupation factors, and the ph term keeps its phase conventions
     (imsrg++ itself notes that this term is not verified).
     """
+    H = devices.compute(H)
     from ..commutator.tables import get_layout_tables, get_tables, scalar_tbme_gather
     ms = H.ms
     e = torch.diagonal(H.one)
@@ -252,6 +255,9 @@ class IMSRGSolver:
             self.gather_omega()
 
     def solve_magnus_euler(self):
+        # with storage devices (devices.py) H(0), the saved H, H(s) between steps and the Omegas are parked there;
+        # the compute device holds eta and the operators of the commutator being evaluated
+        devices.park(self.H_0)
         self.istep = 0
         self.generator.update(self.H_s, self.eta)
         if abs(self.omega_norm_max - self.norm_domega) < 1e-6:
@@ -282,12 +288,14 @@ class IMSRGSolver:
             self.s += self.ds
             self.eta *= self.ds
             self.omegas[-1] = bch_product(self.eta, self.omegas[-1])
+            devices.park(self.eta)         # (with storage devices) not needed until the next generator update
             if len(self.omegas) + self.n_omega_written < 2:
                 self.H_s = bch_transform(self.H_0, self.omegas[-1])
             else:
                 self.H_s = bch_transform(self.H_saved, self.omegas[-1])
             if norm_eta < 1.0 and self.generator.type == "shell-model-atan":
                 self.generator.denominator_cutoff = 1e-6
+            self.eta = devices.compute(self.eta)
             self.generator.update(self.H_s, self.eta)
             self.write_flow_status()
             self.Elast = self.H_s.zero
@@ -295,17 +303,21 @@ class IMSRGSolver:
 
     # ------------------------------------------------------------ transformations
     def transform(self, op):
-        """e^Omega O e^-Omega with all Omegas (scratch files first, then in memory)."""
-        out = op.copy()
-        if out.particle_rank == 1:
-            out.particle_rank = 2
+        """e^Omega O e^-Omega with all Omegas (scratch files first, then in memory); op is not modified."""
+        devices.park(self.eta)     # (with storage devices) only a template for the Omegas read back from scratch
+        out = op                   # bch_transform works on a copy (in the storage pool when there is one)
         for i in range(self.n_omega_written):
             omega = self.eta.copy()
             load_operator_into(omega, _omega_filename(self.scratch, i))
             log(f"Transforming using {_omega_filename(self.scratch, i)}")
             out = bch_transform(out, omega)
+            del omega
         for om in self.omegas:
             out = bch_transform(out, om)
+        if out is op:
+            out = op.copy()
+        if out.particle_rank == 1:
+            out.particle_rank = 2
         return out
 
     def calculate_perturbative_triples(self):
@@ -324,7 +336,7 @@ class IMSRGSolver:
             Htilde = self.transform(self.H_0)
         finally:
             _bch.bch_skip_ieq1 = False
-        return perturbative_triples(omega, Htilde, self.H_s.one)
+        return perturbative_triples(devices.compute(omega), devices.compute(Htilde), devices.compute(self.H_s).one)
 
     # ------------------------------------------------------------ output
     def write_flow_status_header(self):

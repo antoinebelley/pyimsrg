@@ -283,6 +283,8 @@ class HartreeFock:
 
     def transform_to_hf_basis(self, op):
         """C^T O1 C and D_bra^T O2 D_ket for any operator (TransformToHFBasis)."""
+        from . import devices
+        op = devices.compute(op)
         ms = self.ms
         out = op.copy()
         Ct = config.to_device(self.C)

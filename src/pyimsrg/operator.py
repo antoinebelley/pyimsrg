@@ -166,6 +166,25 @@ class Operator:
                         self.parity if parity is None else parity, self.particle_rank,
                         self.herm if herm is None else herm, reduced=self.reduced)
 
+    @property
+    def device(self):
+        """Device of the two-body data (operators may be parked on a storage device, see devices.py)."""
+        return self.two.data.device
+
+    def to(self, device):
+        """The operator on ``device``: self if it is already there, else a copy (three-body part included)."""
+        device = torch.device(device)
+        if self.two.data.device == device and self.one.device == device:
+            return self
+        new = Operator.__new__(Operator)
+        new.__dict__.update(self.__dict__)
+        new.one = self.one.to(device)
+        new.two = TwoBodyME(self.layout, self.two.data.to(device))
+        if self.three is not None:
+            new.three = self.three.copy()
+            new.three.data = new.three.data.to(device)
+        return new
+
     def copy(self):
         new = Operator.__new__(Operator)
         new.__dict__.update(self.__dict__)
@@ -187,31 +206,40 @@ class Operator:
         if isinstance(other, (int, float)):
             self.zero += other
             return self
+        return self._add_scaled(1.0, other)
+
+    def _add_scaled(self, a, other):
+        """+= / -= (as axpy, and the particle rank of the result is the larger one)."""
         self._check_compatible(other)
-        self.zero += other.zero
-        self.one += other.one
-        self.two.data += other.two.data
-        self._add_three(1.0, other)
+        self.zero += a * other.zero
+        self._axpy_data(a, other)
+        self._add_three(a, other)
         self.particle_rank = max(self.particle_rank, other.particle_rank)
         return self
+
+    def _axpy_data(self, a, other):
+        """one += a other.one, two += a other.two for operators on any devices (chunked copies)."""
+        self.one.add_(other.one if other.one.device == self.one.device else other.one.to(self.one.device), alpha=a)
+        dst, src = self.two.data, other.two.data
+        if src.device == dst.device:
+            dst.add_(src, alpha=a)
+        else:
+            step = 1 << 26
+            for s0 in range(0, src.numel(), step):
+                dst[s0:s0 + step].add_(src[s0:s0 + step].to(dst.device), alpha=a)
 
     def _add_three(self, a, other):
         if getattr(other, "three", None) is None:
             return
         three = self.allocate_three()
-        three.data.add_(other.three.data, alpha=a)
+        o = other.three.data
+        three.data.add_(o if o.device == three.data.device else o.to(three.data.device), alpha=a)
 
     def __isub__(self, other):
         if isinstance(other, (int, float)):
             self.zero -= other
             return self
-        self._check_compatible(other)
-        self.zero -= other.zero
-        self.one -= other.one
-        self.two.data -= other.two.data
-        self._add_three(-1.0, other)
-        self.particle_rank = max(self.particle_rank, other.particle_rank)
-        return self
+        return self._add_scaled(-1.0, other)
 
     def __imul__(self, x):
         self.zero *= x
@@ -248,11 +276,10 @@ class Operator:
         return self * -1.0
 
     def axpy(self, a, other):
-        """self += a * other (in place, no temporaries)."""
+        """self += a * other (in place, no temporaries; other may live on another device)."""
         self._check_compatible(other)
         self.zero += a * other.zero
-        self.one.add_(other.one, alpha=a)
-        self.two.data.add_(other.two.data, alpha=a)
+        self._axpy_data(a, other)
         self._add_three(a, other)
         return self
 
@@ -276,13 +303,22 @@ class Operator:
     # ------------------------------------------------------------ norms
     def one_body_norm(self):
         w = one_body_norm_weights(self.ms, self.rank_J, self.rank_T, self.parity)
+        if w.device != self.one.device:
+            w = w.to(self.one.device)
         return math.sqrt(float(torch.sum(w * self.one * self.one)))
 
     def two_body_norm(self):
         if self.particle_rank < 2 or self.layout.size == 0:
             return 0.0
         w = self.layout.norm_weight_vector(self.reduced)
-        return math.sqrt(float(torch.dot(w, self.two.data * self.two.data)))
+        d = self.two.data
+        if w.device == d.device:
+            return math.sqrt(float(torch.dot(w, d * d)))
+        step, tot = 1 << 26, 0.0                       # parked operator: weights moved chunk by chunk
+        for s0 in range(0, d.numel(), step):
+            x = d[s0:s0 + step]
+            tot += float(torch.dot(w[s0:s0 + step].to(d.device), x * x))
+        return math.sqrt(tot)
 
     def three_body_norm(self):
         """ThreeBodyStorage_pn::Norm (zero when the three-body part is not allocated)."""
@@ -316,7 +352,7 @@ class Operator:
 
     def _scale_reduced(self, power):
         ms = self.ms
-        f1 = config.to_device(np.sqrt(ms.j2 + 1.0) ** power)
+        f1 = config.to_device(np.sqrt(ms.j2 + 1.0) ** power).to(self.one.device)
         self.one *= f1[:, None]
         for ib, (chb, chk) in enumerate(self.layout.blocks):
             self.two.block(ib).mul_(math.sqrt(2 * ms.channels[chb].J + 1) ** power)
@@ -359,7 +395,7 @@ class Operator:
             j2 = self.ms.j2
             ph = np.where(((j2[:, None] - j2[None, :]) // 2) % 2 == 0, 1.0, -1.0) if self.rank_J > 0 else np.ones((len(j2), len(j2)))
             self.ms.cache[key] = config.to_device(ph)
-        return self.herm * self.ms.cache[key]
+        return self.herm * self.ms.cache[key].to(self.one.device)
 
     def symmetrize_one_body(self):
         """Impose (anti)hermiticity on the one-body part using its upper triangle."""

@@ -54,6 +54,12 @@ Install on a login node, then activate the same environment in the job script (s
 [scripts/slurm_fir.sh](scripts/slurm_fir.sh) and [docs/hpc.md](docs/hpc.md)).  Check that the GPU is
 seen from a compute node with `python -c "import torch; print(torch.cuda.is_available())"`.
 
+When a run needs more memory than one GPU (IMSRG(2) at emax 16, tensor operators at emax 14, the IMSRG(3f2)
+corrections at emax 12), ask for several GPUs of the node (`--gpus-per-node=h100:2` to `h100:4` on Fir): with
+the default `storage_devices=auto` the first GPU computes and the others hold the parked operators (H(0), H(s),
+Omega, BCH results) and the large work arrays.  Nothing to change in the input; one GPU behaves as before
+(docs/hpc.md, "Several GPUs").
+
 ## Command-line usage
 
 The command line is the same as imsrg++: a list of `key=value` arguments with the same names, defaults
@@ -180,7 +186,8 @@ it rounds like imsrg++ and reproduces its numbers exactly.
 `pyimsrg.compat` provides the interface of the imsrg++ Python bindings: `ModelSpace`, `Operator`
 (with `ThreeBody.SetMode("no2b" | "no2bhalf")`, `ReadFile`, and the `*=`, `+=` arithmetic),
 `ReadWrite`, `HartreeFock`, `HFMBPT`, `IMSRGSolver`, `Generator`, `IMSRGProfiler`, `OperatorFromString`,
-`Trel_Op`, `Commutator` and `BCH`, with the C++ method names.  A script runs on pyimsrg by changing its import:
+`Trel_Op`, `Commutator` and `BCH`, the parity-violating `IMSRGSolverPV`, `GeneratorPV`, `RPA`, `SchiffOp`,
+`SchiffOp_rr2`, `SchiffOp_r3`, with the C++ method names.  A script runs on pyimsrg by changing its import:
 
 ```python
 from pyimsrg.compat import *        # instead of: from pyIMSRG import *
@@ -188,8 +195,78 @@ from pyimsrg.compat import *        # instead of: from pyIMSRG import *
 
 and selects the device with `PYIMSRG_DEVICE=cuda`.  The `run`/`run_combine_delta` flows of
 imsrg_toolkit (`imsrg.py`) reproduce imsrg++ to ~1e-12 (energies, MP2, MP3, `.snt` files;
-`tests/test_compat.py`).  The parity-violating solvers (`IMSRGSolverPV`, `GeneratorPV`) are not available
-and raise `NotImplementedError`.
+`tests/test_compat.py`).
+
+### Parity-violating IMSRG
+
+`pyimsrg.solver.pv.IMSRGSolverPV` (port of IMSRGSolverPV) evolves the Hamiltonian H together with a
+parity-odd, rank-0 interaction V treated to first order, e.g. the P- and T-violating pion exchange
+`VPT_<alpha0>_<alpha1>_<alpha2>` (alpha_i = g gbar_i m_pi^2 / (8 pi M_N)):
+
+    dH/ds = [Eta, H] + [Eta_PV, V],      dV/ds = [Eta, V] + [Eta_PV, H]
+
+with Eta from H and Eta_PV from V (same generator type and denominators).  The Magnus version carries the pair
+(Omega, Omega_PV); any operator is transformed as a pair (O, O_PV), O_PV having the opposite parity, so that
+e.g. the Schiff moment acquires its parity-even (PV-induced) part:
+
+```python
+from pyimsrg.observables.registry import operator_from_string
+from pyimsrg.solver.pv import IMSRGSolverPV
+V = operator_from_string(ms, "VPT_1.0_0.5_0.3")       # rank 0, parity odd, reduced
+solver = IMSRGSolverPV(HNO, V)
+solver.set_generator("white")                         # or shell-model, shell-model-atan, ...; method flow_RK4
+solver.solve()
+H_s, V_s = solver.H_s, solver.V_s
+S, S_pv = solver.transform(operator_from_string(ms, "Schiff_2.7"))   # O_PV starts from zero
+```
+
+The parity-violating operators of `OperatorFromString` are available (`Anapole`, `AnapoleAxial`,
+`AnapoleAxial_p`, `AnapoleAxial_n`, `Schiff_<Rms>`, `VPT_...`, plus `observables.pv.schiff_op_rr2/_r3`), and
+`pyimsrg.rpa.RPA` gives the RPA/TDA phonons and `pv_coupling_effective_charge`.  Everything is checked against
+imsrg++ to ~1e-15 (`tests/test_pv.py`).  The C++ solver itself cannot be run from Python: `GeneratorPV::AddToEtaPV`
+never sets `Generator::H_denom`, so `IMSRGSolverPV.Solve_magnus_euler`/`Solve_RK4` segfault (adding
+`H_denom = &H_s;` there fixes it); the reference flows of the tests are therefore assembled from the C++
+generator, commutators and BCH PV functions (`tests/reference/cpp_pv.py`).  Only IMSRG(2), no hunter-gatherer.
+
+#### PV observables in one run (anapole moment and the like)
+
+`pyimsrg.pvflow` runs the anapole-moment flows of imsrg_toolkit (`PvImsrg.run_anapole_staged_split` and
+`run_anapole`) for any parity-violating interaction and any observable, from the command line or `run(...)`:
+
+```bash
+pyimsrg 2bme=... 3bme=... emax=10 reference=Cs133 valence_space=jj55 ... \
+    pv_interactions=best:/path/PVTCint_DDH_best-...me2j.gz,hpi1:/path/PVTCint_DDH_hpi1-...me2j.gz:1e-7 \
+    pv_operators=Anapole,Schiff_2.7 sm_states=7/2+1 device=cuda
+```
+
+* `pv_interactions`: comma-separated `label:source[:scale[:anti|herm]]` (or just `source`).  A source is a
+  Miyagi (NuHamil) file, read as `ReadOperator2b_Miyagi` and made anti-hermitian like the toolkit
+  (`pv_file_hermiticity=anti`; `herm` keeps it hermitian), or an `OperatorFromString` name such as `VPT_a0_a1_a2`.
+  `scale` multiplies the interaction (the toolkit uses 1e-7 for the files of the individual DDH couplings).
+* `pv_operators`: the observables (`Anapole`, `AnapoleAxial`, `Schiff_<Rms>`, any `OperatorFromString` name).  Each
+  gets a part of the opposite parity, first order in the PV interaction: `<O>pp` (parity even, the toolkit's
+  `Anapolepp`) or `<O>pm` (parity odd).
+* `pv_method=split` (default): the ordinary IMSRG decouples H once; for each interaction, V(s) = e^Omega V e^-Omega
+  and Omega_PV with V_eff = V(s) + [Omega_PV, H(s)] decoupled are found at fixed H(s), exactly to first order, and
+  O_PV = [Omega_PV, O(s)].  The interactions are independent and add linearly.  `staged` (ordinary IMSRG, then the
+  coupled PV-IMSRG of `IMSRGSolverPV`, generators `pv_core_generator`=white then shell-model) and `coupled` (the
+  coupled PV-IMSRG from HF) follow `run_anapole`.
+* Output (imsrg++ names after `intfile`): `VPV_<label>_2b.snt` (V_eff), `<O>_2b.snt`, `<O>pp_<label>_2b.snt`
+  (staged/coupled also `H_<label>.snt`).  With `sm_states` the GPU shell model evaluates them right away, and
+  `<intfile>_pv.csv` lists, for each state, `<J||O_PV||J>`, `<J J|O_PV|J J>` and for the anapole moment k_A
+  (same constants and formula as `kshell_utils.gen_expvals_script_anapole`).
+
+The first-order decoupling of `split` is a linear system: Omega_PV such that V(s) + [Omega_PV, H(s)] has no element in
+the decoupled classes.  The toolkit solves it by Euler steps (`Omega_PV += ds eta_PV(V_eff)` until
+||eta_PV|| < 1e-12), a Richardson iteration that **diverges** when the system has eigenvalues of the wrong sign (near
+degenerate configurations, couplings through the valence-space interaction that the diagonal preconditioner
+ignores).  With the DDH `best` interaction at emax 2 it converges for O16 (33 commutators) but diverges for C13 and
+N15 (p shell) and O17 (sd shell), and three of the Cs133 runs on Fir stopped at 500 iterations with
+||eta_PV|| = 5.7e-5, 48 and 8e78 (initially 4e-5).  pyimsrg solves the system by GMRES (`pv_solver=gmres`,
+default): the same Omega_PV where the loop converges (O16: 9 commutators, same Anapolepp), and converged where it
+does not (29-64 commutators), with the same stopping test (`pv_eta_criterion`, absolute, default 1e-12);
+`pv_solver=euler` (with `pv_ds`, default dsmax) reproduces the toolkit loop.  `pv_max_iter` (500) bounds the
+number of commutators [Omega_PV, H].
 
 ### IMSRG(3f2)
 
@@ -356,7 +433,7 @@ the daughter, the isospin of the states.
 | generators | `white`, `atan`, `imaginary-time`, `wegner`, `qtransfer-atan[_n]`, `shell-model`, `shell-model-atan`, `shell-model-imaginary-time`, `shell-model-wegner`; `denominator_partitioning` (Epstein_Nesbet, Moller_Plesset, MP_isospin), `denominator_delta[_orbit]` |
 | valence spaces | named spaces (`p-shell`, `sd-shell`, ...), references `X<A>`, `custom_valence_space` |
 | output | `valence_file_format=tokyo` (scalar and tensor `.snt`), `nushellx` (scalar only) |
-| operators | `Operators=` with the names of `imsrg_util::OperatorFromString` (`Rp2`, `Rn2`, `Rm2`, `E2`, `M1`, `Fermi`, `GamowTeller`, `HCM_<hw>`, `OBD_...`, ...; `python -c "from pyimsrg.observables import registry; print(registry.supported_names())"`), `OperatorsFromFile` with `input_op_fmt=miyagi` (two-body operators), `write_HO_ops`, `write_HF_ops` |
+| operators | `Operators=` with the names of `imsrg_util::OperatorFromString` (`Rp2`, `Rn2`, `Rm2`, `E2`, `M1`, `Fermi`, `GamowTeller`, `HCM_<hw>`, `OBD_...`, `Schiff_<Rms>`, `Anapole`, `VPT_...`, ...; `python -c "from pyimsrg.observables import registry; print(registry.supported_names())"`), `OperatorsFromFile` with `input_op_fmt=miyagi` (two-body operators), `write_HO_ops`, `write_HF_ops` |
 | other | `scratch` (Omega on disk), `BetaCM` / `hwBetaCM`, `nucleon_mass_correction`, `emax_unocc`, `lmax`, `eta_criterion` |
 
 Scalar operators (rank 0, isoscalar, even parity) go through the scalar commutators.  Tensor,

@@ -67,6 +67,7 @@ class Generator:
         self.denominator_delta_index = -1
         self.partitioning = "Epstein_Nesbet"
         self.only_2b_eta = False
+        self.only_1b_eta = False      # Generator::SetOnly1bEta: no two- and three-body eta
 
     def set_type(self, t):
         self.type = t
@@ -136,6 +137,9 @@ class Generator:
         With ``H_denom`` the energy denominators are those of H_denom and the numerators those of H
         (Generator::UpdateGeneral, used by the perturbative Magnus expansion of solver/mbpt.py).
         """
+        from .. import devices
+        H, H_denom = devices.compute(H), devices.compute(H_denom)
+        devices.unpark(Eta)
         Eta.erase()
         f, kind = self._etafunc()
         self._prepare(H if H_denom is None else H_denom)
@@ -147,9 +151,9 @@ class Generator:
             pairs_i = [i for a in core for i in others]
             pairs_a = [a for a in core for i in others]
             self._set_1b(H, Eta, f, ti(np.array(pairs_i, dtype=np.int64)), ti(np.array(pairs_a, dtype=np.int64)))
-            for ib, (chb, chk) in enumerate(Eta.layout.blocks):
-                tbc = ms.channels[chb]
-                self._set_2b(H, Eta, f, ib, tbc, np.concatenate([tbc.kets_qq, tbc.kets_vv, tbc.kets_qv]), tbc.kets_cc)
+            if self.only_1b_eta:
+                return
+            self._eta_2b(H, Eta, f, kind)
         else:
             cv = ms.core + ms.valence
             vq = ms.valence + ms.qspace
@@ -164,13 +168,23 @@ class Generator:
                     pi.append(i)
                     pa.append(a)
             self._set_1b(H, Eta, f, ti(np.array(pi, dtype=np.int64)), ti(np.array(pa, dtype=np.int64)))
-            for ib, (chb, chk) in enumerate(Eta.layout.blocks):
-                tbc = ms.channels[chb]
+            if self.only_1b_eta:
+                return
+            self._eta_2b(H, Eta, f, kind)
+        if Eta.particle_rank > 2 and H.particle_rank > 2 and not self.only_2b_eta:
+            self._set_3b(H, Eta, f, kind)
+
+    def _eta_2b(self, H, Eta, f, kind):
+        """Two-body part of a (scalar) generator: pp'|hh' (single reference) or pp'|cc,cv + qq,qv|vv (shell model)."""
+        ms = H.ms
+        for ib, (chb, chk) in enumerate(Eta.layout.blocks):
+            tbc = ms.channels[chb]
+            if kind == "single":
+                self._set_2b(H, Eta, f, ib, tbc, np.concatenate([tbc.kets_qq, tbc.kets_vv, tbc.kets_qv]), tbc.kets_cc)
+            else:
                 self._set_2b(H, Eta, f, ib, tbc, np.concatenate([tbc.kets_vv, tbc.kets_qv, tbc.kets_qq]),
                              np.concatenate([tbc.kets_cc, tbc.kets_vc]))
                 self._set_2b(H, Eta, f, ib, tbc, np.concatenate([tbc.kets_qv, tbc.kets_qq]), tbc.kets_vv)
-        if Eta.particle_rank > 2 and H.particle_rank > 2 and not self.only_2b_eta:
-            self._set_3b(H, Eta, f, kind)
 
     def _set_3b(self, H, Eta, f, kind):
         """ConstructGenerator_SingleRef_3body (ppp|ccc) / ConstructGenerator_ShellModel_3body (ppp|ccc, ppp|ccv,

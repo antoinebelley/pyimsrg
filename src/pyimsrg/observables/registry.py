@@ -9,6 +9,7 @@ import time
 from .. import config
 from .basic import kinetic_energy_op, tcm_op, trel_op
 from . import onebody as ob
+from . import pv
 from . import twobody_ops as tb
 
 L_LIST = "spdfghijklmno"
@@ -146,6 +147,10 @@ SIMPLE = {
     "Sigma_n": lambda ms: ob.sigma_op(ms, "neutron"),
     "OccRef": ob.number_op_ref,
     "LdotS": ob.ldots_op,
+    "Anapole": pv.anapole_moment,
+    "AnapoleAxial": lambda ms: pv.anapole_moment_axial(ms, "both"),
+    "AnapoleAxial_p": lambda ms: pv.anapole_moment_axial(ms, "proton"),
+    "AnapoleAxial_n": lambda ms: pv.anapole_moment_axial(ms, "neutron"),
 }
 
 
@@ -215,6 +220,9 @@ PREFIXED = {
     "neutronFBC": (1, lambda ms, a: ob.fourier_bessel_coeff(ms, _istream(a[0], int), 8.0, ms.neutron_orbits)),
     "VWS": (3, lambda ms, a: ob.woods_saxon_1b(ms, _f(a, 0), _f(a, 1), _f(a, 2))),  # VWS_<V0>_<R0>_<a0>
     "HOtrap": (1, lambda ms, a: ob.ho_trap(ms, _f(a))),                        # HOtrap_<hw_trap>
+    "Schiff": (1, lambda ms, a: pv.schiff_op(ms, _f(a))),                      # Schiff_<Rms in fm>
+    # VPT_<alpha0>_<alpha1>_<alpha2>: P- and T-violating pion exchange (extra arguments are ignored)
+    "VPT": (3, lambda ms, a: pv.tviolating_potential_op(ms, [_f(a, i) for i in range(3)])),
 }
 
 

@@ -59,6 +59,22 @@ def _check_supported(p):
     for k, bad in unsupported.items():
         if bad:
             raise NotImplementedError(f"Option {k} is not supported by pyimsrg (yet)")
+    if p.v["pv_interactions"] or p.v["pv_operators"]:
+        from .pvflow import METHODS
+        if p.s["pv_method"] not in METHODS:
+            raise ValueError(f"pv_method={p.s['pv_method']}: expected one of {', '.join(METHODS)}")
+        if p.s["pv_solver"] not in ("gmres", "euler"):
+            raise ValueError("pv_solver must be gmres or euler")
+        if p.s["pv_file_hermiticity"] not in ("anti", "herm"):
+            raise ValueError("pv_file_hermiticity must be anti or herm")
+        if not p.v["pv_interactions"]:
+            raise ValueError("pv_operators needs pv_interactions (the parity-violating interactions)")
+        if p.flag("IMSRG3"):
+            raise NotImplementedError("The PV-IMSRG stage is only available with IMSRG(2) (IMSRG3=false)")
+        if p.s["method"] == "HF":
+            raise NotImplementedError("The PV-IMSRG stage needs method=magnus or NSmagnus")
+        if p.s["pv_method"] != "split" and p.flag("hunter_gatherer"):
+            raise NotImplementedError("pv_method=staged/coupled cannot use hunter_gatherer (as imsrg++)")
 
 
 OpFromFile = namedtuple("OpFromFile", "opname j t p r file2name file3name")
@@ -143,6 +159,8 @@ def run(params=None, **kwargs):
     p = params
     config.VERBOSE = p.s["verbose"] != "false"
     config.set_device(p.s["device"])
+    from . import devices
+    devices.set_storage(p.s["storage_devices"])
     config.profiler.reset()
     log(f"######  pyimsrg  (device = {config.device})")
     log(p.dump())
@@ -215,6 +233,7 @@ def run(params=None, **kwargs):
     log(f"Hbare 0b = {HNO.zero:.8f}")
     emp2 = mp2_energy(HNO)
     log(f"EMP2 = {emp2:.8f}\nTo 2nd order, E = {HNO.zero + emp2:.8f}")
+    devices.park(Hbare)        # (with storage devices) the bare H is not used on the compute device any more
 
     # ------------------------------------------------------------------ IMSRG
     from .commutator import imsrg3
@@ -288,14 +307,26 @@ def run(params=None, **kwargs):
                 if c not in ms.holes or abs(1 - ms.occ[c]) > 1e-6:
                     renormal_order = True
                     break
+
+    # ------------------------------------------------------------------ parity-violating observables
+    intfile = p.s["intfile"]
+    pv_summary, pv_written, pv_partners = None, [], []
+    if p.v["pv_interactions"]:
+        from .pvflow import driver_stage
+        log("PV-IMSRG: parity-violating interactions " + ", ".join(p.v["pv_interactions"])
+            + f" (method {p.s['pv_method']}), observables " + ", ".join(p.v["pv_operators"]))
+        pv_summary, pv_written, pv_partners = driver_stage(p, ms, hf, solver, HNO, renormal_order, intfile,
+                                                           write_tensor_tokyo, write_tokyo)
+
     if renormal_order:
         log(f"Undoing NO wrt A={ms.Aref} Z={ms.Zref}")
         H = undo_normal_ordering(solver.H_s)
         H = do_normal_ordering_core(H)
         solver.H_s = H
 
-    intfile = p.s["intfile"]
     results = {"E0": solver.H_s.zero, "EHF": hf.EHF}
+    if pv_summary is not None:
+        results["pv"] = pv_summary
     if dE_triples is not None:
         results["E_triples"] = dE_triples
     if len(ms.valence) > 0:
@@ -307,6 +338,7 @@ def run(params=None, **kwargs):
             write_nushellx_sps(solver.H_s, intfile + ".sp")
     else:
         log(f"Core Energy = {solver.H_s.zero:.6f}")
+    devices.park(solver.H_s)   # (with storage devices) keep the compute device for the operator transformations
 
     # ------------------------------------------------------------------ operators
     written_ops = []            # (.snt file, rank_J, rank_T, parity 0/1) for the shell-model step
@@ -337,7 +369,7 @@ def run(params=None, **kwargs):
                 op.make_reduced()
             if p.flag("write_HF_ops"):
                 op = _write_tensor_debug(op, intfile + opnames[i] + "_HF", p)
-            op = solver.transform(op)
+            op = solver.transform(devices.park(op))
             if renormal_order:
                 op = do_normal_ordering_core(undo_normal_ordering(op))
             log(f"   IMSRG: {op.zero}")
@@ -363,7 +395,11 @@ def run(params=None, **kwargs):
     if p.s["sm_states"]:
         if not (len(ms.valence) > 0 and p.s["valence_file_format"] == "tokyo"):
             raise ValueError("sm_states needs a valence space and valence_file_format=tokyo")
-        results["shell_model"] = run_shell_model(p, intfile + ".snt", written_ops, ms)
+        results["shell_model"] = run_shell_model(p, intfile + ".snt", written_ops + pv_written, ms)
+        if pv_partners:
+            from .pvflow import shell_model_summary
+            out = p.s["pv_output"] if p.s["pv_output"] != "default" else intfile + "_pv.csv"
+            results["pv_shell_model"] = shell_model_summary(results["shell_model"], pv_partners, out)
     solver.cleanup_scratch()
     log(config.profiler.report())
     log(f"Total time: {time.time() - t_start:.2f} s")

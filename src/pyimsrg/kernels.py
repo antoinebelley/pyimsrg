@@ -75,6 +75,7 @@ class Contraction12:
     y_layout : BlockLayout of Y (rank_J must be 0)
     z_mask, m_mask : boolean norb x norb masks of the (i,j) and (a,b) elements to consider.
     """
+    CHUNK = 1 << 26                  # entries per chunk when the lists or Y live on a storage device
 
     def __init__(self, y_layout, z_mask, m_mask):
         ms = y_layout.ms
@@ -112,12 +113,14 @@ class Contraction12:
             ent_coeff.append(coeff[v])
             ent_trans.append(trans[v])
         cat = (lambda xs, dt: np.concatenate(xs).astype(dt) if xs else np.zeros(0, dtype=dt))
-        self.ent_q = config.to_index(cat(ent_q, np.int64))
-        self.ent_flat = config.to_index(cat(ent_flat, np.int64))
-        self.ent_coeff = config.to_device(cat(ent_coeff, np.float64))
+        # entry lists in the storage pool of devices.py (several GB at emax 16), applied chunk by chunk
+        from . import devices as dv
+        self.ent_q = dv.from_numpy(cat(ent_q, np.int64), torch.int64)
+        self.ent_flat = dv.from_numpy(cat(ent_flat, np.int64), torch.int64)
+        self.ent_coeff = dv.from_numpy(cat(ent_coeff, np.float64), config.DTYPE)
         trans = cat(ent_trans, bool)
         self.has_trans = bool(trans.any())
-        self.ent_trans = torch.as_tensor(trans, device=config.device)
+        self.ent_trans = dv.from_numpy(trans, torch.bool)
         self.nquad = nquad
         self.z_idx = config.to_index(I * norb + Jo)
         self.m_idx = config.to_index(A * norb + B)
@@ -125,11 +128,17 @@ class Contraction12:
 
     def reduce_y(self, y_data, herm_y=1):
         """W_q = sum_J coeff * Y  for each quadruple (i,j,a,b)."""
-        coeff = self.ent_coeff
-        if self.has_trans and herm_y != 1:
-            coeff = torch.where(self.ent_trans, coeff * herm_y, coeff)
-        W = torch.zeros(self.nquad, dtype=config.DTYPE, device=y_data.device)
-        W.index_add_(0, self.ent_q, coeff * y_data[self.ent_flat])
+        from . import devices as dv
+        W = torch.zeros(self.nquad, dtype=config.DTYPE, device=config.device)
+        n = self.ent_q.numel()
+        on_compute = self.ent_q.device == config.device and y_data.device == config.device
+        step = n if on_compute else self.CHUNK
+        for s in range(0, n, max(step, 1)):
+            e = min(s + step, n)
+            coeff = dv.here(self.ent_coeff[s:e])
+            if self.has_trans and herm_y != 1:
+                coeff = torch.where(dv.here(self.ent_trans[s:e]), coeff * herm_y, coeff)
+            W.index_add_(0, dv.here(self.ent_q[s:e]), coeff * dv.take(y_data, dv.here(self.ent_flat[s:e])))
         return W
 
     def apply_w(self, W, M):

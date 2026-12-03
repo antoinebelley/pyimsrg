@@ -74,6 +74,71 @@ Host memory: interaction files are read on the host.  Only the part of a `.me2j`
 `emax` / `e3max` is read, but the NO2B 3N matrix elements and the `.me2j` arrays stay in host memory
 during Hartree-Fock; request host memory accordingly (the Slurm template asks for 128 GB).
 
+### Several GPUs: `storage_devices=`
+
+When a run does not fit on one GPU (IMSRG(2) at emax 16, tensor operators at emax 14, the IMSRG(3f2)
+corrections at emax 12), give the job more GPUs of the same node (Fir: 4 x H100 per node): the computation stays
+on the first one and everything that is only stored, accumulated or read in chunks goes to the others
+(`pyimsrg/devices.py`), over NVLink:
+
+* **parked operators**: the bare Hamiltonian, H(0), the Hamiltonian saved at the last new Omega, H(s) between steps
+  and after the flow, the Omegas, eta during the operator transformations, the operator being transformed, and the
+  results accumulated by `bch_transform` / `bch_product` (the transformed operator, the new Omega).  They are
+  brought back to the first GPU only where they are computed with (commutators, generator, normal ordering,
+  writers do it automatically);
+* **pooled work arrays and index lists**: the cross-coupled Z_bar, X_bar, Y_bar of the particle-hole commutators
+  (scalar and tensor), the cached Pandya element lists, and all the large intermediates of the IMSRG(3f2)
+  factorized commutators.
+
+The first GPU then holds eta, Omega and the two or three operators of the commutator being evaluated, plus chunked
+temporaries.  Measured where one H100 is used (`scripts/profile_memory.py`, emax 12): a scalar Magnus step peaks at
+14.0 GB, of which ~8 GB operators (7 alive), 3.0 GB Z_bar and 2.1 GB cached Pandya lists; the BCH transformation
+of Gamow-Teller peaks at 25.7 GB (tensor operators are twice the size of scalar ones, Z_bar 4.4 GB).  Everything
+scales by ~3.3 per emax step of 2.
+
+Measured VS-IMSRG(2) runs of Ca48 (fp shell, EM1.8/2.0 NN+3N, e3max 24, `smax=500 dsmax=0.5 omega_norm_max=0.25`,
+`scratch` set, no hunter-gatherer) with the command-line driver on Fir H100s:
+
+| emax | GPUs | operator | flow steps (time) | peak GPU memory per device | whole run |
+|-----:|-----:|----------|------------------:|---------------------------|----------:|
+| 14 | 2 | GamowTeller | 255 (71 min) | 41.6 / 71.8 GB | 3 h 43 min |
+| 16 | 4 | Rp2 | 275 (3 h 54 min) | 66.7 / 66.5 / 64.6 / 61.1 GB | 5 h 9 min |
+
+(memory as reported by nvidia-smi, sampled every minute; on one H100 the emax 14 flow alone peaks at 72 GB and the
+Gamow-Teller transformation does not fit.)
+Without hunter-gatherer every Omega written to `scratch` is applied to the operator separately; at emax 14 the
+Gamow-Teller transformation through 53 Omegas takes ~2 h.  `hunter_gatherer=true` keeps one Omega.
+
+With one GPU nothing changes (no parking, no pool).  Keep the default `storage_devices=auto` (all the other GPUs
+of the job), or give a list (`cuda:1,cuda:2`), `cpu` (host memory, much slower) or `none`.
+
+The IMSRG(3f2) factorized double commutators (the BCH correction with two-body intermediates, used for the final
+transformation of H and of the operators) build cross-coupled and doubled two-body intermediates much larger than
+an operator.  Measured on one H100 for Ca48 (fp shell, EM1.8/2.0, imsrg_3f2.py settings):
+
+| emax | H transformation (scalar 3f2) | Gamow-Teller transformation (tensor 3f2) |
+|-----:|------------------------------:|-----------------------------------------:|
+| 10   | 22.5 GB | 34.7 GB |
+| 12   | > 79 GB (out of memory) | ~125 GB (extrapolated) |
+
+These intermediates are allocated in a storage pool (`pyimsrg/devices.py`): with several GPUs in the job they
+go to the other GPUs (the one with the most free memory each time) and the computation stays on the first one,
+which keeps its memory for the operators and the arithmetic; blocks and gathers are copied over NVLink.  With
+one GPU nothing changes.  Ask Slurm for more GPUs on the same node (Fir: 4 x H100 per node) and keep the
+default `storage_devices=auto` (command line / `run(...)`), `--storage auto` (scripts/imsrg3f2_operators.py)
+or `devices.set_storage("auto")` (Python); `none`, `cpu` (host memory, slower) or a list such as
+`cuda:1,cuda:2` are also accepted.
+
+```bash
+sbatch --gpus-per-node=h100:3 --mem=480G --time=12:00:00 job.sh    # emax 12, Gamow-Teller with tensor 3f2
+```
+
+The results do not depend on where the buffers live: `tests/test_multigpu.py` (two GPUs) compares the scalar,
+Gamow-Teller and E2 factorized commutators with every pooled buffer on the second GPU against one GPU
+(identical to 1e-13), and the emax 4 Ca48 Gamow-Teller run with all buffers on GPU 1 reproduces the
+single-GPU .snt files to 1e-14; the copies cost ~10% at emax 4.  The element index lists of the tensor
+recouplings are kept in host memory (~130 GB at emax 12 for Gamow-Teller): request host memory accordingly.
+
 ### Omega on disk: `scratch=`
 
 With `scratch=/path/to/dir` each completed Omega is written to `dir/OMEGA_<pid><n>.npz` (one operator,

@@ -24,6 +24,7 @@ import numpy as np
 import torch
 
 from .. import config
+from .. import devices as dv
 from ..angmom.wigner import sixj_array
 from .tables import expand as _expand, gather as _g, get_tables, get_layout_tables
 
@@ -239,7 +240,7 @@ def pandya_scalar_transpose(X, cs):
     starts = np.concatenate([[0], np.cumsum(sizes)])
     xoff = -np.ones(cs.nch, dtype=np.int64)
     xoff[kets] = starts[:-1]
-    out = torch.zeros(int(starts[-1]), dtype=config.DTYPE, device=config.device)
+    out = dv.zeros(int(starts[-1]))
     if starts[-1] == 0:
         return out, xoff
     ti = config.to_index
@@ -266,7 +267,7 @@ def pandya_scalar_transpose(X, cs):
             flat, fac = _gather(tab, lt, hX, J, J, a, d, c, b)
             w = torch.where((Jmin <= J) & (J <= Jmax), (2 * J + 1) * six[ia, ib, Jcc, ic, id_, J], 0.0)
             acc -= w * fac * X.two.data[flat]
-        out[s:e] = hX * (occ[a] - occ[b]) * acc
+        dv.store(out[s:e], hX * (occ[a] - occ[b]) * acc)
     return out, xoff
 
 
@@ -290,7 +291,7 @@ def pandya_tensor(Y, cs, tblocks, nine):
         if (cs.parity[r] + cs.parity[c] + Y.parity) % 2 or not abs(cs.J[r] - cs.J[c]) <= Lam <= cs.J[r] + cs.J[c]:
             sizes[i] = 0  # early return of the C++ routine: block stays zero
     starts = np.concatenate([[0], np.cumsum(sizes)])
-    out = torch.zeros(int(starts[-1]), dtype=config.DTYPE, device=config.device)
+    out = dv.zeros(int(starts[-1]))
     if starts[-1] == 0:
         return out, starts
     ti = config.to_index
@@ -351,7 +352,7 @@ def pandya_tensor(Y, cs, tblocks, nine):
         acc *= _g(hat, J1) * _sgn(J1) * torch.where(a_ > d_, _sgn(_g((ja + jd) // 2, ei) + 1 + J1), 1.0)
         el = torch.zeros(e - s, dtype=config.DTYPE, device=config.device).index_add_(0, ei, acc)
         norm = torch.where(a == d, SQRT2, 1.0) * torch.where(c == b, SQRT2, 1.0)
-        out[s:e] = -el * norm * hat[Jr] * hat[Jc] * _sgn((jb + jd) // 2 + Jc)
+        dv.store(out[s:e], -el * norm * hat[Jr] * hat[Jc] * _sgn((jb + jd) // 2 + Jc))
     return out, starts
 
 
@@ -436,7 +437,7 @@ def add_inverse_tensor_pandya(zflat, zoff, Z, nine):
                 zo = _g(zsym, cbn + ck)
                 ok &= zo >= 0
                 idx = zo + torch.where(direct, nk * ipld + ikq, ikq * nb2 + iplt)
-                f = _g(nine.data, n9base + kk * stride_) * _g(zflat, torch.where(ok, idx, 0))
+                f = _g(nine.data, n9base + kk * stride_) * dv.take(zflat, torch.where(ok, idx, 0))
                 acc += torch.where(ok, f * torch.where(direct, phd[sg], pht[sg]) * _g(hat, J4), 0.0)
             acc *= _g(hat, J3) * _sgn(J3)
             S = torch.zeros(len(i), dtype=config.DTYPE, device=config.device).index_add_(0, ei, acc)
@@ -507,18 +508,18 @@ def comm222_phst(X, Y, Z):
         for b, k, ix, iy in pairs:
             zoff[b, k] = tot
             tot += cs.nk[b] * 2 * cs.nk[k]
-        zflat = torch.zeros(int(tot), dtype=config.DTYPE, device=config.device)
+        zflat = dv.zeros(int(tot))
 
         def xmat(ch):
             n2 = 2 * cs.nph[cs.flip(ch, X.parity)]
             if n2 == 0:
                 return torch.zeros((cs.nk[ch], 0), dtype=config.DTYPE, device=config.device)
-            return xflat[xoff[ch]:xoff[ch] + cs.nk[ch] * n2].view(cs.nk[ch], n2)
+            return dv.here(xflat[xoff[ch]:xoff[ch] + cs.nk[ch] * n2]).view(cs.nk[ch], n2)
 
         def ymat(u, v):
             t = tidx[(u, v)]
             r, c = tblocks[t]
-            return yflat[ystarts[t]:ystarts[t + 1]].view(2 * cs.nph[r], cs.nk[c]) if ystarts[t + 1] > ystarts[t] \
+            return dv.here(yflat[ystarts[t]:ystarts[t + 1]]).view(2 * cs.nph[r], cs.nk[c]) if ystarts[t + 1] > ystarts[t] \
                 else torch.zeros((2 * cs.nph[r], cs.nk[c]), dtype=config.DTYPE, device=config.device)
 
         for b, k, ix, iy in pairs:
@@ -533,6 +534,6 @@ def comm222_phst(X, Y, Z):
             top = torch.cat([YJ1J2, torch.cat([YJ1J2[h:] * PhY, YJ1J2[:h] * PhY], dim=0)], dim=1)
             bot = hX * torch.cat([XJ2, torch.cat([XJ2[:, h2:] * PhX, XJ2[:, :h2] * PhX], dim=1)], dim=0).T
             n = cs.nk[b] * 2 * cs.nk[k]
-            zflat[zoff[b, k]:zoff[b, k] + n] = (Mleft @ torch.cat([top, bot], dim=0)).reshape(-1)
+            dv.store(zflat[zoff[b, k]:zoff[b, k] + n], (Mleft @ torch.cat([top, bot], dim=0)).reshape(-1))
     with config.profiler.time("_AddInverseTensorPandya"):
         add_inverse_tensor_pandya(zflat, zoff, Z, nine)

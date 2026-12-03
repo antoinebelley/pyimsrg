@@ -23,6 +23,8 @@ def _occ_vector(ms, occupied):
 
 def normal_order(op, sign=1, occupied=None):
     """Return a new operator normal ordered (sign=+1) or un-normal ordered (sign=-1) w.r.t. ``occupied``."""
+    from . import devices
+    op = devices.compute(op)
     ms = op.ms
     if occupied is None:
         occupied = ms.holes

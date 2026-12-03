@@ -164,3 +164,57 @@ def new_cpp_op3(cms, rank_J=0, rank_T=0, parity=0, herm=1):
     {1: cop.SetHermitian, -1: cop.SetAntiHermitian, 0: cop.SetNonHermitian}[herm]()
     cop.ThreeBody.SetMode("pn")
     return cop
+
+
+# ------------------------------------------------------------------------------ Miyagi (NuHamil) operator files
+def write_miyagi(X, fn, emax, e2max, mirror_sign=None):
+    """Write X in the format of ReadOperator2b_Miyagi (gzipped), with every (bra, ket) and (ket, bra) record.
+
+    The two-body values are X's normalized elements.  With ``mirror_sign`` (+1 or -1) the records whose bra
+    channel index is above the ket one hold mirror_sign times the transposed stored element instead, i.e. the
+    file is symmetric (+1, as the NuHamil PV files) or antisymmetric (-1) whatever X's hermiticity.
+    """
+    import gzip
+    from pyimsrg.io.miyagi import file_orbits
+    ms = X.ms
+    orbs = file_orbits(emax)
+    idx = lambda k, t: ms.orbit_lookup.get((int(orbs[k, 0]), int(orbs[k, 1]), int(orbs[k, 2]), t), -1)
+    vals = []
+    one = X.one.cpu().numpy()
+    l, j2, e = orbs[:, 1], orbs[:, 2], orbs[:, 3]
+    for i1 in range(len(orbs)):
+        for i2 in range(len(orbs)):
+            if (l[i1] + l[i2] + X.parity) % 2 or j2[i1] + j2[i2] < 2 * X.rank_J or abs(j2[i1] - j2[i2]) > 2 * X.rank_J:
+                continue
+            for ta, tb in [(-1, -1), (1, 1), (1, -1), (-1, 1)]:
+                a, b = idx(i1, ta), idx(i2, tb)
+                vals.append(one[a, b] if a >= 0 and b >= 0 else 0.0)
+    combos = [(-1, -1, -1, -1), (-1, -1, -1, 1), (-1, -1, 1, -1), (-1, -1, 1, 1), (-1, 1, -1, 1), (-1, 1, 1, -1),
+              (-1, 1, 1, 1), (1, -1, 1, -1), (1, -1, 1, 1), (1, 1, 1, 1)]
+
+    def tbme(Jb, Jk, a, b, c, d):
+        if min(a, b, c, d) < 0:
+            return 0.0
+        if mirror_sign is not None and ms.pair_channel(Jb, a, b) > ms.pair_channel(Jk, c, d):
+            return mirror_sign * X.get_tbme_norm(Jk, Jb, c, d, a, b)
+        return X.get_tbme_norm(Jb, Jk, a, b, c, d)
+    for i1 in range(len(orbs)):
+        for i2 in range(i1 + 1):
+            if e[i1] + e[i2] > e2max:
+                continue
+            for i3 in range(len(orbs)):
+                for i4 in range(i3 + 1):
+                    if e[i3] + e[i4] > e2max or (l[i1] + l[i2] + l[i3] + l[i4] + X.parity) % 2:
+                        continue
+                    for Jij in range(abs(j2[i1] - j2[i2]) // 2, (j2[i1] + j2[i2]) // 2 + 1):
+                        for Jkl in range(abs(j2[i3] - j2[i4]) // 2, (j2[i3] + j2[i4]) // 2 + 1):
+                            if not abs(Jij - Jkl) <= X.rank_J <= Jij + Jkl:
+                                continue
+                            for ta, tb, tc, td in combos:
+                                vals.append(tbme(Jij, Jkl, idx(i1, ta), idx(i2, tb), idx(i3, tc), idx(i4, td)))
+    with gzip.open(fn, "wt") as f:
+        f.write("# test operator\n")
+        f.write(f"{X.rank_J} {1 - 2 * X.parity} {X.rank_T} {emax} {e2max} {emax}\n{X.zero:.8f}\n")
+        for k in range(0, len(vals), 4):
+            f.write(" ".join(f"{v: .8e}" for v in vals[k:k + 4]) + "\n")
+    return fn

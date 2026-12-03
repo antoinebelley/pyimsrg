@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 from .. import config
+from .. import devices as dv
 from ..kernels import get_contraction12
 from ..modelspace import OCC_CUT
 from .pandya import comm222_phss
@@ -169,8 +170,9 @@ def comm222_pp_hh_221ss(X, Y, Z):
     if X.particle_rank < 2 or Y.particle_rank < 2:
         return
     ms = Z.ms
-    Mpp = torch.zeros_like(Z.two.data)
-    Mhh = torch.zeros_like(Z.two.data)
+    # two operator-sized intermediates, in the storage pool of devices.py when there is one
+    Mpp = dv.zeros(Z.two.data.numel())
+    Mhh = dv.zeros(Z.two.data.numel())
     lay = Z.layout
     for ib, (chb, chk) in enumerate(lay.blocks):
         tbc = ms.channels[chb]
@@ -199,17 +201,17 @@ def comm222_pp_hh_221ss(X, Y, Z):
             mpp = mpp - Yb @ (wpp[:, None] * Xb)
             if len(hh):
                 mhh = mhh - Yb[:, hht] @ (whh[:, None] * Xb[hht])
-        Mpp[off:off + nr * nc] = mpp.reshape(-1)
-        Mhh[off:off + nr * nc] = mhh.reshape(-1)
+        dv.store(Mpp[off:off + nr * nc], mpp.reshape(-1))
+        dv.store(Mhh[off:off + nr * nc], mhh.reshape(-1))
     # one-body part: z_ij = 1/(2j_i+1) sum_c sum_J (2J+1) [n_c Mpp_cicj + nbar_c Mhh_cicj]
     n = ms.occ
     nc = np.where(np.abs(n) > 1e-9, n, 0.0)
     nbar = np.where(np.abs(1 - n) > 1e-9, 1 - n, 0.0)
     K = get_contraction12(lay, (Z.rank_T, Z.parity), "diag")
     dZ = K(Mpp, config.to_device(np.diag(nc)), herm_y=Z.herm) + K(Mhh, config.to_device(np.diag(nbar)), herm_y=Z.herm)
-    Mpp -= Mhh                 # Z2 += Mpp - Mhh, without a third two-body-sized buffer
+    dv.axpy_into(Mpp, Mhh, -1.0)   # Z2 += Mpp - Mhh, without a third two-body-sized buffer
     del Mhh
-    Z.two.data += Mpp
+    dv.add_into(Z.two.data, Mpp)
     _add_one_body_upper(Z, dZ)
 
 

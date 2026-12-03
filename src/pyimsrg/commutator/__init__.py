@@ -10,7 +10,9 @@ def _not_reduced(op):
 
 
 def commutator(X, Y):
-    """Z = [X, Y] truncated at the two-body level."""
+    """Z = [X, Y] truncated at the two-body level (parked operands are brought to the compute device)."""
+    from .. import devices
+    X, Y = devices.compute(X), devices.compute(Y)
     config.profiler.counter["N_Commutators"] += 1
     if X.rank_J == 0 and Y.rank_J == 0:
         Xn, Yn = _not_reduced(X), _not_reduced(Y)
@@ -18,6 +20,11 @@ def commutator(X, Y):
             with config.profiler.time("CommutatorScalarScalar"):
                 return commutator_scalar_scalar(Xn, Yn)
         from .tensor import commutator_scalar_scalar_general
+        from . import imsrg3
+        if imsrg3.use_imsrg3:
+            # imsrg++ adds the IMSRG(3) terms here (comm232ss_slow for the 232 term); not ported
+            raise NotImplementedError("IMSRG(3) commutators of scalar operators that change parity or isospin "
+                                      "are not implemented (only IMSRG(2) terms would be applied)")
         with config.profiler.time("CommutatorScalarScalar_general"):
             Z = commutator_scalar_scalar_general(Xn, Yn)
         if Z.parity != 0 or Z.rank_T != 0:

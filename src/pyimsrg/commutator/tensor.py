@@ -16,6 +16,7 @@ import numpy as np
 import torch
 
 from .. import config
+from .. import devices as dv
 from ..kernels import get_contraction12
 from ..modelspace import OCC_CUT, channel_index
 from ..tensor_kernels import block_any, get_lift, hsign, lift_left, lift_right, sixj_JJL, tbme_gather
@@ -233,8 +234,9 @@ def comm222_pp_hh_221st(X, Y, Z):
     N = ms.norbits
     lay = Z.layout
     Lam = Z.rank_J
-    Mpp = torch.zeros_like(Z.two.data)
-    Mhh = torch.zeros_like(Z.two.data)
+    # two operator-sized intermediates, in the storage pool of devices.py when there is one
+    Mpp = dv.zeros(Z.two.data.numel())
+    Mhh = dv.zeros(Z.two.data.numel())
     for ib, (chb, chk) in enumerate(lay.blocks):
         tb, tk = ms.channels[chb], ms.channels[chk]
         mpp = torch.zeros(lay.shapes[ib], dtype=config.DTYPE, device=config.device)
@@ -250,11 +252,9 @@ def comm222_pp_hh_221st(X, Y, Z):
             if len(hh):
                 mhh += sgn * (Lb[:, hh] @ (nn[:, None] * Rb[hh]))
         off = lay.offsets[ib]
-        Mpp[off:off + mpp.numel()] = mpp.reshape(-1)
-        Mhh[off:off + mhh.numel()] = mhh.reshape(-1)
-    if Z.particle_rank > 1:
-        Z.two.data += Mpp - Mhh
-    # one-body part: Z_ij = sum_c sum_J1J2 hat {J1 J2 L; jj ji jc} (-1)^(jj+jc+J1+L) [n_c Mpp + nbar_c Mhh]_cicj
+        dv.store(Mpp[off:off + mpp.numel()], mpp.reshape(-1))
+        dv.store(Mhh[off:off + mhh.numel()], mhh.reshape(-1))
+    # one-body part (first, so that Mpp can then become Mpp - Mhh in place): Z_ij = sum_c sum_J1J2 hat {J1 J2 L; jj ji jc} (-1)^(jj+jc+J1+L) [n_c Mpp + nbar_c Mhh]_cicj
     key = ("c221st", _rank(Z))
     if key not in ms.occ_cache:
         ms.occ_cache[key] = _C221stLists(ms, _rank(Z))
@@ -281,10 +281,14 @@ def comm222_pp_hh_221st(X, Y, Z):
             for J2 in range(abs(J1 - Lam), min(ms.Jmax, J1 + Lam) + 1):
                 ok = ok1 & (lo2 <= J2) & (J2 <= hi2)
                 f, g = tbme_gather(tab, lt, J1, J2, c, i, c, j, hz)
-                m = wpp * Mpp[f] + whh * Mhh[f]
+                m = wpp * dv.take(Mpp, f) + whh * dv.take(Mhh, f)
                 coeff = c1 * math.sqrt((2 * J1 + 1) * (2 * J2 + 1)) * S[xj, xi, xc, J1, J2]
                 acc += torch.where(ok, coeff * g * m, 0.0)
         dZ.index_add_(0, i * N + j, acc * norm)
+    if Z.particle_rank > 1:
+        dv.axpy_into(Mpp, Mhh, -1.0)
+        del Mhh
+        dv.add_into(Z.two.data, Mpp)
     _add_upper_tensor(Z, dZ.view(N, N))
 
 
@@ -308,7 +312,9 @@ def _symmetrize_tensor(Z):
 
 def commutator_scalar_tensor(X, Y, terms=None):
     """Z = [X, Y] with X a non-reduced scalar (rank_J = 0) and Y a reduced tensor (CommutatorScalarTensor)."""
+    from .. import devices
     from ..operator import Operator
+    X, Y = devices.compute(X), devices.compute(Y)
     from . import imsrg3
     ms = Y.ms
     # imsrg++ gives Z the particle rank of Y; with the tensor IMSRG(3) terms on, Z always has a three-body part
@@ -425,8 +431,8 @@ def comm222_pp_hh_221ss(X, Y, Z):
         raise NotImplementedError("Taking the commutator of two isospin-changing operators (not in imsrg++)")
     ms = Z.ms
     lay = Z.layout
-    Mpp = torch.zeros_like(Z.two.data)
-    Mhh = torch.zeros_like(Z.two.data)
+    Mpp = dv.zeros(Z.two.data.numel())
+    Mhh = dv.zeros(Z.two.data.numel())
     for ib, (chb, chk) in enumerate(lay.blocks):
         tb, tk = ms.channels[chb], ms.channels[chk]
         ch_XY, ch_YX = chb, chk
@@ -452,15 +458,17 @@ def comm222_pp_hh_221ss(X, Y, Z):
             if len(hh):
                 mhh -= Y_ijab[:, hh] @ (nn[:, None] * X_abkl[hh])
         off = lay.offsets[ib]
-        Mpp[off:off + mpp.numel()] = mpp.reshape(-1)
-        Mhh[off:off + mhh.numel()] = mhh.reshape(-1)
-    Z.two.data += Mpp - Mhh
+        dv.store(Mpp[off:off + mpp.numel()], mpp.reshape(-1))
+        dv.store(Mhh[off:off + mhh.numel()], mhh.reshape(-1))
     n = ms.occ
     nc = np.where(np.abs(n) > 1e-9, n, 0.0)
     nbar = np.where(np.abs(1 - n) > 1e-9, 1 - n, 0.0)
     K = get_contraction12(lay, (Z.rank_T, Z.parity), "diag")
     hz = hsign(Z)
     dZ = K(Mpp, config.to_device(np.diag(nc)), herm_y=hz) + K(Mhh, config.to_device(np.diag(nbar)), herm_y=hz)
+    dv.axpy_into(Mpp, Mhh, -1.0)          # Z2 += Mpp - Mhh
+    del Mhh
+    dv.add_into(Z.two.data, Mpp)
     _add_one_body_upper_ss(Z, dZ)
 
 

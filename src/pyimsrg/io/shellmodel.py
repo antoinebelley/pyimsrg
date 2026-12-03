@@ -74,6 +74,8 @@ def _header(o, ms, kind, file2n, file3n, zero_body, zero_prec, aref, zref):
 
 def write_tokyo(op, filename, mode="", file2n="", file3n=""):
     """Scalar operator in KSHELL .snt format (ReadWrite::WriteTokyo)."""
+    from .. import devices
+    op = devices.compute(op)
     ms = op.ms
     o = CppStream()
     orb2k = _header(o, ms, "interaction", file2n, file3n, op.zero, 9, int(ms.Aref), int(ms.Zref))
@@ -124,6 +126,8 @@ def write_tokyo(op, filename, mode="", file2n="", file3n=""):
 
 def write_tensor_tokyo(filename, op, file2n="", file3n=""):
     """Reduced matrix elements of a tensor operator in .snt format (ReadWrite::WriteTensorTokyo)."""
+    from .. import devices
+    op = devices.compute(op)
     ms = op.ms
     o = CppStream()
     orb2k = _header(o, ms, "operator", file2n, file3n, op.zero, None, int(ms.Acore), int(ms.Zcore))
@@ -175,6 +179,8 @@ def _write(filename, text):
 
 def write_nushellx_int(op, filename, mode="int", file2n="", file3n=""):
     """NuShellX .int file (ReadWrite::WriteNuShellX_intfile); mode 'op' averages pnpn and npnp."""
+    from .. import devices
+    op = devices.compute(op)
     import math
     ms = op.ms
     SQ2 = math.sqrt(2.0)
@@ -237,6 +243,8 @@ def write_nushellx_int(op, filename, mode="int", file2n="", file3n=""):
 
 def write_nushellx_sps(op, filename):
     """NuShellX .sp file (ReadWrite::WriteNuShellX_sps)."""
+    from .. import devices
+    op = devices.compute(op)
     ms = op.ms
     vp, vn, orb2n = _valence_maps(ms)
     acore = sum(int(ms.j2[i]) + 1 for i in ms.core)

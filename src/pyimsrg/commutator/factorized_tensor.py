@@ -21,6 +21,7 @@ import numpy as np
 import torch
 
 from .. import config
+from .. import devices as dv
 from ..tensor_kernels import hsign, sixj_JJL, tbme_gather
 from .tables import get_layout_tables, get_tables
 
@@ -104,7 +105,7 @@ def _block_any(op, chb, chk):
 def full_from(op):
     """Full buffer (all orientations) of the normalized two-body blocks of op."""
     fl = full_layout(op.ms, op.rank_J, op.rank_T, op.parity)
-    out = torch.zeros(fl.size, dtype=config.DTYPE, device=config.device)
+    out = dv.zeros(fl.size)
     for ib, (chb, chk) in enumerate(fl.blocks):
         blk = _block_any(op, chb, chk)
         if blk is not None:
@@ -123,23 +124,23 @@ def product_scalar_left(E, fl, Gbuf, w):
     """M = E diag(w) G per block: E scalar (normalized blocks), G a full tensor buffer; w(ch) -> ket weights of
     the intermediate channel (the bra channel of the block).  Normalized result in the same full layout."""
     ms = E.ms
-    out = torch.zeros_like(Gbuf)
+    out = dv.zeros_like(Gbuf)
     for ib, (chb, chk) in enumerate(fl.blocks):
         e = E.two.get_block(chb, chb)
         if e is None:
             continue
-        fl.view(out, ib).copy_(e @ (w(chb)[:, None] * fl.view(Gbuf, ib)))
+        dv.store(fl.view(out, ib), e @ (w(chb)[:, None] * dv.here(fl.view(Gbuf, ib))))
     return out
 
 
 def product_scalar_right(fl, Gbuf, E, w):
     """M = G diag(w) E per block (E scalar on the ket side)."""
-    out = torch.zeros_like(Gbuf)
+    out = dv.zeros_like(Gbuf)
     for ib, (chb, chk) in enumerate(fl.blocks):
         e = E.two.get_block(chk, chk)
         if e is None:
             continue
-        fl.view(out, ib).copy_(fl.view(Gbuf, ib) @ (w(chk)[:, None] * e))
+        dv.store(fl.view(out, ib), dv.here(fl.view(Gbuf, ib)) @ (w(chk)[:, None] * e))
     return out
 
 
@@ -189,7 +190,7 @@ def k1(V, fl, Ybuf, Lam, zmask, vmask=None):
                     continue
                 f, g = fl.gather(tab, J1, J2, B, I, A, Jo)
                 coeff = c1 * math.sqrt((2 * J1 + 1) * (2 * J2 + 1)) * S[xj, xi, xa, J1, J2]
-                acc += torch.where(ok, coeff * g * Ybuf[f], 0.0)
+                acc += torch.where(ok, coeff * g * dv.take(Ybuf, f), 0.0)
         out.index_add_(0, I * N + Jo, V[A, B] * acc)
     return out.view(N, N)
 
@@ -273,11 +274,12 @@ def comm223_231_chi1b(Eta, Gamma, Z):
     nbar = 1 - n
     w2P = (lambda ch: 2 * pair_weights(ms, ch)[0])
     w2Q = (lambda ch: 2 * pair_weights(ms, ch)[1])
-    M1, M2 = product_scalar_right(fl, G, Eta, w2P), product_scalar_right(fl, G, Eta, w2Q)
-    L1, L2 = product_scalar_left(Eta, fl, G, w2P), product_scalar_left(Eta, fl, G, w2Q)
     Dn, Dnb = torch.diag(n), torch.diag(nbar)
-    chi = (k1(Dnb, fl, M1, Lam, zmask) * nbar[None, :] - k1(Dn, fl, M2, Lam, zmask) * n[None, :]
-           + nbar[:, None] * k1(Dnb, fl, L1, Lam, zmask) - n[:, None] * k1(Dn, fl, L2, Lam, zmask))
+    # one product buffer alive at a time (each is as large as G)
+    chi = k1(Dnb, fl, product_scalar_right(fl, G, Eta, w2P), Lam, zmask) * nbar[None, :]
+    chi = chi - k1(Dn, fl, product_scalar_right(fl, G, Eta, w2Q), Lam, zmask) * n[None, :]
+    chi = chi + nbar[:, None] * k1(Dnb, fl, product_scalar_left(Eta, fl, G, w2P), Lam, zmask)
+    chi = chi - n[:, None] * k1(Dn, fl, product_scalar_left(Eta, fl, G, w2Q), Lam, zmask)
     Z.one += 0.5 * k2(chi, Eta, Lam, zmask)
 
 
@@ -402,7 +404,8 @@ def cc_trace(fc, Mbuf, Lam, zmask):
             f, okf = fc.gather(tab, torch.full_like(I, Jr), torch.full_like(I, Jc), I, E, Jo, E)
             ok = ok & okf
             ph = _phase_t((jp + je) // 2 + Jc + Lam)
-            acc += torch.where(ok, ph * S[xp, xq, xe, Jc, Jr] * Mbuf[f] * math.sqrt((2 * Jr + 1) * (2 * Jc + 1)), 0.0)
+            acc += torch.where(ok, ph * S[xp, xq, xe, Jc, Jr] * dv.take(Mbuf, f) * math.sqrt((2 * Jr + 1) * (2 * Jc + 1)),
+                               0.0)
     out = torch.zeros(N * N, dtype=config.DTYPE, device=config.device)
     out.index_add_(0, I * N + Jo, acc)
     return out.view(N, N)
@@ -431,7 +434,7 @@ def comm223_231_chi2b(Eta, Gamma, Z):
     Lam = Gamma.rank_J
     zmask = ms.one_body_mask(Lam, Gamma.rank_T, Gamma.parity)
     fl, G = full_from(Gamma)
-    Y = torch.zeros_like(G)
+    Y = dv.zeros_like(G)
     EF = {}
     for ch, tbc in enumerate(ms.channels):
         if tbc.nkets == 0:
@@ -443,34 +446,45 @@ def comm223_231_chi2b(Eta, Gamma, Z):
         F = P[:, None] * Q[None, :] - Q[:, None] * P[None, :]
         EF[ch] = (e, e * F)
     for ib, (chb, chk) in enumerate(fl.blocks):
-        g = fl.view(G, ib)
-        y = fl.view(Y, ib)
+        g = dv.here(fl.view(G, ib))
+        val = None
         if chb in EF:
             eb, efb = EF[chb]
-            y += (eb @ efb) @ g
+            val = (eb @ efb) @ g
         if chk in EF:
             ek, efk = EF[chk]
-            y -= g @ (efk @ ek)
+            t = g @ (efk @ ek)
+            val = -t if val is None else val - t
+        if val is not None:
+            dv.acc(fl.view(Y, ib), val)
+    del G
     Z.one += k1(torch.eye(ms.norbits, dtype=config.DTYPE, device=config.device), fl, Y, Lam, zmask)
     del Y
     # cross-coupled diagrams
     fp = _full_pandya(ms)
     EB = pandya_full(Eta, fp)
     fc, GB = pandya_full_tensor(Gamma)
-    Eblk = {}
-    for ch, off, n, J in fp.channels:
-        Eb = EB[off:off + 4 * n * n].view(2 * n, 2 * n)
-        Eblk[ch] = (Eb, Eb * _cc_occ(ms, ch))
-    MB = torch.zeros_like(GB)
+    cc_off = {ch: (off, n) for ch, off, n, J in fp.channels}
+
+    def eblk(ch):
+        """(Ebar, Ebar o O) of CC channel ch, on the compute device."""
+        off, n = cc_off[ch]
+        Eb = dv.here(EB[off:off + 4 * n * n]).view(2 * n, 2 * n)
+        return Eb, Eb * _cc_occ(ms, ch)
+    MB = dv.zeros_like(GB)
     for ib, (r, c) in enumerate(fc.blocks):
-        g = fc.view(GB, ib)
-        m = fc.view(MB, ib)
-        if r in Eblk:
-            Er, EOr = Eblk[r]
-            m += Er @ (EOr @ g)
-        if c in Eblk:
-            Ec, EOc = Eblk[c]
-            m -= (g @ EOc) @ Ec
+        g = dv.here(fc.view(GB, ib))
+        val = None
+        if r in cc_off:
+            Er, EOr = eblk(r)
+            val = Er @ (EOr @ g)
+        if c in cc_off:
+            Ec, EOc = eblk(c)
+            t = (g @ EOc) @ Ec
+            val = -t if val is None else val - t
+        if val is not None:
+            dv.store(fc.view(MB, ib), val)
+    del GB, EB
     Z.one += cc_trace(fc, MB, Lam, zmask)
 
 
@@ -599,11 +613,11 @@ def std_dbl(ms, Lam, parity, rank_T=0):
 def std_dbl_from(op):
     """Doubled unnormalized blocks S X S^T of op (scalar or tensor), all orientations."""
     sd = std_dbl(op.ms, op.rank_J, op.parity, op.rank_T)
-    out = torch.zeros(sd.size, dtype=config.DTYPE, device=config.device)
+    out = dv.zeros(sd.size)
     for ib, (chb, chk) in enumerate(sd.blocks):
         blk = _block_any(op, chb, chk)
         if blk is not None:
-            sd.view(out, ib).copy_(sd.S(chb) @ blk @ sd.S(chk).T)
+            dv.store(sd.view(out, ib), sd.S(chb) @ blk @ sd.S(chk).T)
     return sd, out
 
 
@@ -616,8 +630,11 @@ def _ninej(nine, tab, i1, i2, i3, i4, C, D, A, B, ok):
 
 
 def _elements(layout, kind):
-    """Device arrays (row pair x, y; column pair z, w; J_row, J_col; flat position) of all the elements of a FullCC
-    (kind 'cc') or StdDbl (kind 'std') layout, skipping the zero second-half copies of x == y kets (cached)."""
+    """Arrays (row pair x, y; column pair z, w; J_row, J_col; flat position) of all the elements of a FullCC
+    (kind 'cc') or StdDbl (kind 'std') layout, skipping the zero second-half copies of x == y kets (cached).
+
+    They are kept on the host (int32, the positions int64) and moved to the device chunk
+    by chunk (_chunk): on the device they would take ~30 GB at emax 10 for a Gamow-Teller-like operator."""
     if getattr(layout, "_elements", None) is None:
         ms = layout.ms
         chans = ms.cc_channels if kind == "cc" else ms.channels
@@ -632,10 +649,18 @@ def _elements(layout, kind):
             RR, CC = np.repeat(R, len(C)), np.tile(C, len(R))
             parts.append((xr[RR], yr[RR], xc[CC], yc[CC], np.full(len(RR), tr.J), np.full(len(RR), tc.J),
                           layout.offsets[ib] + RR * (2 * tc.nkets) + CC))
-        cat = (lambda i: config.to_index(np.concatenate([p[i] for p in parts])) if parts
-               else torch.zeros(0, dtype=torch.int64, device=config.device))
+        def cat(i):
+            dt = np.int64 if i == 6 else np.int32
+            t = torch.from_numpy(np.concatenate([p[i] for p in parts]).astype(dt)) if parts \
+                else torch.zeros(0, dtype=torch.int64 if i == 6 else torch.int32)
+            return t                    # not pinned: ~64 GB at emax 12 would exceed locked-memory limits
         layout._elements = tuple(cat(i) for i in range(7))
     return layout._elements
+
+
+def _chunk(arrays, s0, s1):
+    """The slice [s0, s1) of host index arrays, as int64 device tensors."""
+    return tuple(a[s0:s1].to(config.device, non_blocking=True).long() for a in arrays)
 
 
 ECHUNK = 1 << 18
@@ -652,12 +677,12 @@ def pandya_t(ms, Lam, parity, src, reader, reverse_ket=False, rank_T=None):
     fc = full_cc(ms, Lam, parity, reader.rank_T if rank_T is None else rank_T)
     nine = get_ninej_table(ms, Lam)
     hat = torch.sqrt(2.0 * torch.arange(ms.Jmax + 2, device=config.device, dtype=config.DTYPE) + 1.0)
-    out = torch.zeros(fc.size, dtype=config.DTYPE, device=config.device)
+    out = dv.zeros(fc.size)
     A_, B_, C_, D_, JR, JC, POS = _elements(fc, "cc")
     W = nine.W
     for s0 in range(0, len(A_), ECHUNK):
         s1 = min(s0 + ECHUNK, len(A_))
-        a, b, c, d, Jr, Jc = A_[s0:s1], B_[s0:s1], C_[s0:s1], D_[s0:s1], JR[s0:s1], JC[s0:s1]
+        a, b, c, d, Jr, Jc, pos = _chunk((A_, B_, C_, D_, JR, JC, POS), s0, s1)
         ja, jb, jc, jd = tab.j2[a], tab.j2[b], tab.j2[c], tab.j2[d]
         base, stride, Amin = nine.base(tab, a, d, b, c, Jr, Jc)
         lo1 = torch.abs(ja - jd) // 2
@@ -682,10 +707,10 @@ def pandya_t(ms, Lam, parity, src, reader, reverse_ket=False, rank_T=None):
             else:
                 f, okf = reader.flat(row, reader.pair(tab, K2c, c_, b_))
                 expo = p0 + K2c
-            v = n9 * src[f] * hK1 * hat[K2c] * _phase_t(expo)
+            v = n9 * dv.take(src, f) * hK1 * hat[K2c] * _phase_t(expo)
             acc += torch.where(ok & okf, v, 0.0)
         el = torch.zeros(s1 - s0, dtype=config.DTYPE, device=config.device).index_add_(0, ei, acc)
-        out[POS[s0:s1]] = -el * hat[Jr] * hat[Jc]
+        dv.put(out, pos, -el * hat[Jr] * hat[Jc])
     return fc, out
 
 
@@ -701,13 +726,12 @@ def inv_pandya_t(ms, Lam, parity, fc, Xbar, variant="inv"):
     sd = std_dbl(ms, Lam, parity, fc.rank_T)
     nine = get_ninej_table(ms, Lam)
     hat = torch.sqrt(2.0 * torch.arange(ms.Jmax + 2, device=config.device, dtype=config.DTYPE) + 1.0)
-    out = torch.zeros(sd.size, dtype=config.DTYPE, device=config.device)
+    out = dv.zeros(sd.size)
     P_, Q_, R_, S_, J1A, J2A, POS = _elements(sd, "std")
     W = nine.W
     for s0 in range(0, len(P_), ECHUNK):
         s1 = min(s0 + ECHUNK, len(P_))
-        p, q, r, s_ = P_[s0:s1], Q_[s0:s1], R_[s0:s1], S_[s0:s1]
-        J1, J2 = J1A[s0:s1], J2A[s0:s1]
+        p, q, r, s_, J1, J2, pos = _chunk((P_, Q_, R_, S_, J1A, J2A, POS), s0, s1)
         if variant in ("inv_qp", "mode1"):
             p, q = q, p                      # the element (q p),(r s) of the inverse
         jp, jq, jr, js = tab.j2[p], tab.j2[q], tab.j2[r], tab.j2[s_]
@@ -736,10 +760,10 @@ def inv_pandya_t(ms, Lam, parity, fc, Xbar, variant="inv"):
             else:
                 f, okf = fc.flat(row, fc.pair(tab, Kcc, r_, q_))
                 expo = p0 + Kcc
-            v = n9 * Xbar[f] * hKr * hat[Kcc] * _phase_t(expo)
+            v = n9 * dv.take(Xbar, f) * hKr * hat[Kcc] * _phase_t(expo)
             acc += torch.where(ok & okf, v, 0.0)
         el = torch.zeros(s1 - s0, dtype=config.DTYPE, device=config.device).index_add_(0, ei, acc)
-        out[POS[s0:s1]] = -el * hat[J1] * hat[J2]
+        dv.put(out, pos, -el * hat[J1] * hat[J2])
     return sd, out
 
 
@@ -753,7 +777,7 @@ def _antisym_add(Z, sd, buf, coef, phase_ab=False):
         sb = sd.index.get((chb, chk))
         if sb is None:
             continue
-        X = sd.view(buf, sb)
+        X = dv.here(sd.view(buf, sb))
         tb, tk = ms.channels[chb], ms.channels[chk]
         nb, nk = tb.nkets, tk.nkets
         ib_ = np.arange(nb)
@@ -781,51 +805,81 @@ def comm223_232_chi2b(Eta, Gamma, Z):
     by the tensor Pandya transform and its inverse (pandya_t, inv_pandya_t), and the h_Gamma-conjugate pieces
     written with Gamma in its own position."""
     from . import factorized as Fs
+    from ..tensor_kernels import block_any
     ms = Z.ms
     Lam, par = Gamma.rank_J, Gamma.parity
     hE = 1 if Eta.herm == 1 else -1
     fp = Fs._full_pandya(ms)
     lay = Eta.layout
+    # Large buffers (scalar CC E, N, D, III, ...; tensor CC G, products; doubled standard) live in the storage
+    # pool of devices.py and are read block by block on the compute device.
     E = Fs.pandya_full(Eta, fp)
     fc, G = pandya_full_tensor(Gamma)
-    # scalar CC pieces per channel
-    Eb, Nb, Db = {}, {}, {}
-    III = torch.zeros_like(E)
-    for ch, n, J, eb in Fs._cc_blocks(fp, E):
+    cc_off = {ch: (off, n) for ch, off, n, J in fp.channels}
+
+    def blk(buf, ch):
+        """Block of CC channel ch of a scalar CC buffer, on the compute device."""
+        off, n = cc_off[ch]
+        return dv.here(buf[off:off + 4 * n * n]).view(2 * n, 2 * n)
+
+    # scalar CC pieces per channel: N = E o (B nx + A nbar_x), D = E o (A ny + B nbar_y), III = E N
+    NB, DB, III = dv.zeros_like(E), dv.zeros_like(E), dv.zeros_like(E)
+    for ch, off, n, J in fp.channels:
+        sl = slice(off, off + 4 * n * n)
+        eb = dv.here(E[sl]).view(2 * n, 2 * n)
         A, B, nx, ny = Fs._occ_cc(ms, fp, ch)
         N_ = eb * (B[:, None] * nx[None, :] + A[:, None] * (1 - nx)[None, :])
         D_ = eb * (A[:, None] * ny[None, :] + B[:, None] * (1 - ny)[None, :])
-        Eb[ch], Nb[ch], Db[ch] = eb, N_, D_
-        off = fp.offset[ch]
-        III[off:off + 4 * n * n] = (eb @ N_).reshape(-1)
-    # tensor CC products: V = G N, V2 = hE N^T G (conjugate of hE hG V^T), VI = G D, VI2 = hE D^T G
-    V = torch.zeros_like(G)
-    VI = torch.zeros_like(G)
-    VI2 = torch.zeros_like(G)
-    for ib, (r, c) in enumerate(fc.blocks):
-        g = fc.view(G, ib)
-        if c in Nb:
-            fc.view(V, ib).add_(g @ Nb[c])
-            fc.view(VI, ib).add_(g @ Db[c])
-        if r in Nb:
-            fc.view(V, ib).add_(hE * (Nb[r].T @ g))
-            fc.view(VI2, ib).add_(hE * (Db[r].T @ g))
+        dv.store(NB[sl], N_.reshape(-1))
+        dv.store(DB[sl], D_.reshape(-1))
+        dv.store(III[sl], (eb @ N_).reshape(-1))
+
+    # tensor CC products V = G N + hE N^T G (with the conjugate of hE hG V^T), VI = G D, VI2 = hE D^T G, built one
+    # at a time just before they are used: each is as large as G (~15 GB for Gamow-Teller at emax 12)
+    def cc_product(which):
+        X = dv.zeros_like(G)
+        for ib, (r, c) in enumerate(fc.blocks):
+            g = dv.here(fc.view(G, ib))
+            val = None
+            if which == "V":
+                if c in cc_off:
+                    val = g @ blk(NB, c)
+                if r in cc_off:
+                    t = hE * (blk(NB, r).T @ g)
+                    val = t if val is None else val + t
+            elif which == "VI":
+                if c in cc_off:
+                    val = g @ blk(DB, c)
+            elif r in cc_off:
+                val = hE * (blk(DB, r).T @ g)
+            if val is not None:
+                dv.store(fc.view(X, ib), val)
+        return X
+
     # (1) Z += PIII G + G PIII^T - Eta PVI - PVI2 Eta
     PIII = Fs._std_from_cc(ms, lay, III, Fs._INV, -1.0)
-    sd, buf = inv_pandya_t(ms, Lam, par, fc, VI, "inv")
+    X = cc_product("VI")
+    sd, buf = inv_pandya_t(ms, Lam, par, fc, X, "inv")
+    del X
     PVI = Z.same_kind(); _antisym_add(PVI, sd, buf, 1.0)
-    sd, buf = inv_pandya_t(ms, Lam, par, fc, VI2, "inv")
+    del buf
+    X = cc_product("VI2")
+    sd, buf = inv_pandya_t(ms, Lam, par, fc, X, "inv")
+    del X
     PVI2 = Z.same_kind(); _antisym_add(PVI2, sd, buf, 1.0)
-    del VI, VI2, buf
-    from ..tensor_kernels import block_any
+    del buf
+
+    def pblk(ch):
+        if (ch, ch) not in lay.index:
+            return None
+        n = ms.channels[ch].nkets
+        o = lay.offsets[lay.index[(ch, ch)]]
+        return dv.here(PIII[o:o + n * n]).view(n, n)
     for ib, (chb, chk) in enumerate(Z.layout.blocks):
         g = block_any(Gamma, chb, chk)
         if g is None:
             continue
-        pb = PIII[lay.offsets[lay.index[(chb, chb)]]:].narrow(0, 0, ms.channels[chb].nkets ** 2).view(
-            ms.channels[chb].nkets, -1) if (chb, chb) in lay.index else None
-        pk = PIII[lay.offsets[lay.index[(chk, chk)]]:].narrow(0, 0, ms.channels[chk].nkets ** 2).view(
-            ms.channels[chk].nkets, -1) if (chk, chk) in lay.index else None
+        pb, pk = pblk(chb), pblk(chk)
         eb_, ek_ = Eta.two.get_block(chb, chb), Eta.two.get_block(chk, chk)
         out = torch.zeros_like(g)
         if pb is not None:
@@ -842,29 +896,38 @@ def comm223_232_chi2b(Eta, Gamma, Z):
     RIII = Fs._cc_from(ms, III, "cc", [(Fs._ALL, (1, 2), (0, 3), (1, 2), -1.0, None),
                                         (Fs._ALL, (0, 3), (1, 2), (1, 2), -1.0, None)])
     del III
-    _, RV = pandya_t(ms, Lam, par, V, fc, reverse_ket=True)
-    del V
-    F = torch.zeros_like(G)
+    X = cc_product("V")
+    del NB, DB
+    _, F = pandya_t(ms, Lam, par, X, fc, reverse_ket=True)       # RV, overwritten block by block by F
+    del X
     for ib, (r, c) in enumerate(fc.blocks):
-        m = fc.view(F, ib)
-        if r in Eb:
-            m += Eb[r] @ fc.view(RV, ib)
-        if c in Eb:
-            off = fp.offset[c]
-            nc = ms.cc_channels[c].nkets
-            m += fc.view(G, ib) @ RIII[off:off + 4 * nc * nc].view(2 * nc, 2 * nc)
-    del RV, RIII
+        v = fc.view(F, ib)
+        m = dv.here(v)
+        new = blk(E, r) @ m if r in cc_off else None
+        if c in cc_off:
+            t = dv.here(fc.view(G, ib)) @ blk(RIII, c)
+            new = t if new is None else new + t
+        if new is None:
+            v.zero_()
+        else:
+            dv.store(v, new)
+    del RIII
     sd, buf = inv_pandya_t(ms, Lam, par, fc, F, "mode1")
+    del F
     _antisym_add(Z, sd, buf, 1.0, phase_ab=True)
-    del F, buf
+    del buf
     # (3) standard intermediates IV (scalar) and VII (tensor), recoupled to CC: F2 = RIV Gbar, F3 = RVII Ebar
     dbl = Fs._std_doubled(ms)
+    std_off = {ch: (off, n) for ch, off, n, J in dbl.channels}
+
+    def sblk(buf, ch):
+        off, n = std_off[ch]
+        return dv.here(buf[off:off + 4 * n * n]).view(2 * n, 2 * n)
     EP = Fs._std_doubled_op(Eta)
-    IV = torch.zeros_like(EP)
-    Dstd = {}
+    IV, DS = dv.zeros_like(EP), dv.zeros_like(EP)
     for ch, off, n, J in dbl.channels:
         sl = slice(off, off + 4 * n * n)
-        ep = EP[sl].view(2 * n, 2 * n)
+        ep = dv.here(EP[sl]).view(2 * n, 2 * n)
         tbc = ms.channels[ch]
         x = np.concatenate([tbc.p, tbc.q]); y = np.concatenate([tbc.q, tbc.p])
         occ = ms.occ
@@ -872,37 +935,46 @@ def comm223_232_chi2b(Eta, Gamma, Z):
         nx, ny = config.to_device(occ[x]), config.to_device(occ[y])
         C_ = ep * (Q[:, None] * nx[None, :] + P[:, None] * (1 - nx)[None, :])
         D_ = ep * (Q[:, None] * ny[None, :] + P[:, None] * (1 - ny)[None, :])
-        IV[sl] = (ep @ C_ + (ep @ D_).T).reshape(-1)
-        Dstd[ch] = D_
+        dv.store(IV[sl], (ep @ C_ + (ep @ D_).T).reshape(-1))
+        dv.store(DS[sl], D_.reshape(-1))
     del EP
     RIV = Fs._cc_from(ms, IV, "std", [(Fs._ALL, (0, 3), (2, 1), None, -1.0, None)])
     del IV
     sdg, GP = std_dbl_from(Gamma)
-    VII = torch.zeros_like(GP)
+    VII = dv.zeros_like(GP)
     for ib, (chb, chk) in enumerate(sdg.blocks):
-        gp = sdg.view(GP, ib)
-        m = sdg.view(VII, ib)
-        if chk in Dstd:
-            m += gp @ Dstd[chk]
-        if chb in Dstd:
-            m += hE * (Dstd[chb].T @ gp)
-    del GP
-    _, RVII = pandya_t(ms, Lam, par, VII, sdg, reverse_ket=True)
+        gp = dv.here(sdg.view(GP, ib))
+        val = None
+        if chk in std_off:
+            val = gp @ sblk(DS, chk)
+        if chb in std_off:
+            t = hE * (sblk(DS, chb).T @ gp)
+            val = t if val is None else val + t
+        if val is not None:
+            dv.store(sdg.view(VII, ib), val)
+    del GP, DS
+    _, F3 = pandya_t(ms, Lam, par, VII, sdg, reverse_ket=True)   # RVII, overwritten by F3 = RVII Ebar
     del VII
-    F2 = torch.zeros_like(G)
-    F3 = torch.zeros_like(G)
     for ib, (r, c) in enumerate(fc.blocks):
-        if r in Eb:
-            off = fp.offset[r]
-            nr = ms.cc_channels[r].nkets
-            fc.view(F2, ib).add_(RIV[off:off + 4 * nr * nr].view(2 * nr, 2 * nr) @ fc.view(G, ib))
-        if c in Eb:
-            fc.view(F3, ib).add_(fc.view(RVII, ib) @ Eb[c])
-    del RIV, RVII
-    sd, buf = inv_pandya_t(ms, Lam, par, fc, F2, "inv")
-    _antisym_add(Z, sd, buf, 0.5)
+        v = fc.view(F3, ib)
+        if c in cc_off:
+            dv.store(v, dv.here(v) @ blk(E, c))
+        else:
+            v.zero_()
     sd, buf = inv_pandya_t(ms, Lam, par, fc, F3, "inv_qp")
+    del F3
     _antisym_add(Z, sd, buf, 0.5, phase_ab=True)
+    del buf
+    for ib, (r, c) in enumerate(fc.blocks):                       # last use of G: F2 = RIV Gbar in its place
+        v = fc.view(G, ib)
+        if r in cc_off:
+            dv.store(v, blk(RIV, r) @ dv.here(v))
+        else:
+            v.zero_()
+    del RIV, E
+    sd, buf = inv_pandya_t(ms, Lam, par, fc, G, "inv")
+    del G
+    _antisym_add(Z, sd, buf, 0.5)
 
 
 def comm223_231(Eta, Gamma, Z):

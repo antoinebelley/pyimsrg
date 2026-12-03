@@ -21,6 +21,7 @@ import numpy as np
 import torch
 
 from .. import config
+from .. import devices as dv
 from ..kernels import get_contraction12
 from .pandya import SQRT2, _sixj_base
 from .scalar import _lifted
@@ -184,7 +185,7 @@ def pandya_full(X, fp):
     ket_local, chan, pphase = tab.ket_local.reshape(-1), tab.chan.reshape(-1), tab.pair_phase.reshape(-1)
     bid = torch.diagonal(lt.bid).contiguous()
     xd = X.two.data
-    out = torch.zeros(fp.size, dtype=config.DTYPE, device=config.device)
+    out = dv.zeros(fp.size)
     for a, b, c, d, Jcc, pos in fp.element_chunks():
         ja, jb, jc, jd = tab.j2[a], tab.j2[b], tab.j2[c], tab.j2[d]
         Jmin = torch.maximum(torch.abs(ja - jd), torch.abs(jc - jb)) // 2
@@ -202,7 +203,7 @@ def pandya_full(X, fp):
         w = torch.where(ok, -gather(six, s6 + J) * gather(pphase, ad) * gather(pphase, cb), 0.0)
         xs = torch.zeros(len(a), dtype=config.DTYPE, device=config.device).index_add_(0, ei, w * gather(xd, flat))
         norm = torch.where(a == d, SQRT2, 1.0) * torch.where(c == b, SQRT2, 1.0)
-        out[pos] = xs * norm
+        dv.put(out, pos, xs * norm)
     return out
 
 
@@ -283,17 +284,17 @@ def comm223_231_chi2b(Eta, Gamma, Z):
     fp = _full_pandya(ms)
     XB = pandya_full(Eta, fp)
     YB = pandya_full(Gamma, fp)
-    eeg = torch.zeros(fp.size // 2, dtype=config.DTYPE, device=config.device)
+    eeg = dv.zeros(fp.size // 2)
     for ch, off, n, J in fp.channels:
-        Xb = XB[off:off + 4 * n * n].view(2 * n, 2 * n)
-        Yb = YB[off:off + 4 * n * n].view(2 * n, 2 * n)
+        Xb = dv.here(XB[off:off + 4 * n * n]).view(2 * n, 2 * n)
+        Yb = dv.here(YB[off:off + 4 * n * n]).view(2 * n, 2 * n)
         A, B = _cc_ph_weights(ms, fp, ch)
         O = A[:, None] * B[None, :] - B[:, None] * A[None, :]
         EE = (2 * J + 1) * (Xb[:n] @ (Xb * O))
-        eeg[off // 2:off // 2 + 2 * n * n] = (EE @ Yb).reshape(-1)
+        dv.store(eeg[off // 2:off // 2 + 2 * n * n], (EE @ Yb).reshape(-1))
     del XB, YB
     g = _gather231(ms, fp)
-    vals = (g.c0 + hGamma * g.ch) * g.inv * eeg[g.flat]
+    vals = (g.c0 + hGamma * g.ch) * g.inv * dv.take(eeg, g.flat)
     dZ = torch.zeros(g.N * g.N, dtype=config.DTYPE, device=config.device).index_add_(0, g.target, vals)
     _add_one_body_lower(Z, dZ.view(g.N, g.N), hZ)
 
@@ -478,7 +479,7 @@ def _recouple(ms, src, kind, labels, J, terms, n_out):
             w = gather(six, s6)
             if ph is not None:
                 w = w * _phase(tab, gather(lab[ph[0]], ei), gather(lab[ph[1]], ei), K)
-            val = torch.where(ok, w * gather(src, flat), 0.0)
+            val = torch.where(ok, w * dv.take(src, flat), 0.0)
             acc = torch.zeros(e - s, dtype=config.DTYPE, device=config.device).index_add_(0, ei, val)
             if outer is not None:
                 acc = acc * outer(lab, Jc)
@@ -489,9 +490,9 @@ def _recouple(ms, src, kind, labels, J, terms, n_out):
 def _cc_from(ms, src, kind, terms):
     """A CC buffer (FullPandya layout) from recouplings of ``src``."""
     fp = _full_pandya(ms)
-    out = torch.zeros(fp.size, dtype=config.DTYPE, device=config.device)
+    out = dv.zeros(fp.size)
     for a, b, c, d, J, pos in fp.element_chunks():
-        out[pos] = _recouple(ms, src, kind, (a, b, c, d), J, terms, len(a))
+        dv.put(out, pos, _recouple(ms, src, kind, (a, b, c, d), J, terms, len(a)))
     return out
 
 
@@ -516,13 +517,13 @@ def _std_from_cc(ms, layout, src, f, coef, phase_ab=False):
     for perm, which in [((0, 1, 2, 3), None), ((1, 0, 2, 3), "ab"), ((0, 1, 3, 2), "cd"), ((1, 0, 3, 2), "abcd")]:
         m = (lambda t, perm=perm: tuple(perm[i] for i in t))
         terms.append((m(o6), m(row), m(col), None if ph is None else m(ph), coef, outers[which]))
-    out = torch.zeros(layout.size, dtype=config.DTYPE, device=config.device)
+    out = dv.zeros(layout.size)
     for a, b, c, d, J, pos, norm in _std_element_chunks(layout):
         labels = (a, b, c, d)
         vals = _recouple(ms, src, "cc", labels, J, terms, len(a)) * norm
         if phase_ab:
             vals = vals * phab(labels, J)
-        out[pos] = vals
+        dv.put(out, pos, vals)
     return out
 
 
@@ -549,18 +550,21 @@ def _std_doubled_op(X):
     """Unnormalized doubled blocks S X S^T of a scalar operator, in the _StdDoubled layout."""
     ms = X.ms
     dbl = _std_doubled(ms)
-    out = torch.zeros(dbl.size, dtype=config.DTYPE, device=config.device)
+    out = dv.zeros(dbl.size)
     for ch, off, n, J in dbl.channels:
         blk = X.two.get_block(ch, ch)
         if blk is None:
             continue
         S = dbl.S[ch]
-        out[off:off + 4 * n * n] = (S @ blk @ S.T).reshape(-1)
+        dv.store(out[off:off + 4 * n * n], (S @ blk @ S.T).reshape(-1))
     return out
 
 
 def comm223_232_chi2b(Eta, Gamma, Z):
-    """Two-body part with two-body intermediates (all diagrams), scalar operators."""
+    """Two-body part with two-body intermediates (all diagrams), scalar operators.
+
+    The large buffers (cross-coupled and doubled) are allocated in the storage pool of devices.py and the CC
+    products are built one at a time just before they are used (at most five CC buffers alive at once)."""
     ms = Z.ms
     hE, hG = _sign(Eta), _sign(Gamma)
     fp = _full_pandya(ms)
@@ -569,51 +573,65 @@ def comm223_232_chi2b(Eta, Gamma, Z):
     # cross-coupled E, G and the products III = E N, V = G N, VI = G D, VI2 = hE D^T G
     E = pandya_full(Eta, fp)
     G = pandya_full(Gamma, fp)
-    III, V, VI, VI2 = (torch.zeros_like(E) for _ in range(4))
-    for (ch, n, J, Eb), (_, _, _, Gb) in zip(_cc_blocks(fp, E), _cc_blocks(fp, G)):
-        A, B, nx, ny = _occ_cc(ms, fp, ch)
-        N = Eb * (B[:, None] * nx[None, :] + A[:, None] * (1 - nx)[None, :])
-        D = Eb * (A[:, None] * ny[None, :] + B[:, None] * (1 - ny)[None, :])
-        off = fp.offset[ch]
-        sl = slice(off, off + 4 * n * n)
-        III[sl] = (Eb @ N).reshape(-1)
-        V[sl] = (Gb @ N).reshape(-1)
-        VI[sl] = (Gb @ D).reshape(-1)
-        VI2[sl] = (hE * (D.T @ Gb)).reshape(-1)
+
+    def cc_product(which):
+        out = dv.zeros_like(E)
+        for ch, off, n, J in fp.channels:
+            sl = slice(off, off + 4 * n * n)
+            Eb = dv.here(E[sl]).view(2 * n, 2 * n)
+            A, B, nx, ny = _occ_cc(ms, fp, ch)
+            if which in ("III", "V"):
+                M = Eb * (B[:, None] * nx[None, :] + A[:, None] * (1 - nx)[None, :])        # N
+            else:
+                M = Eb * (A[:, None] * ny[None, :] + B[:, None] * (1 - ny)[None, :])        # D
+            if which == "III":
+                val = Eb @ M
+            else:
+                Gb = dv.here(G[sl]).view(2 * n, 2 * n)
+                val = hE * (M.T @ Gb) if which == "VI2" else Gb @ M
+            dv.store(out[sl], val.reshape(-1))
+        return out
 
     # Z += PIII G + G PIII^T - Eta PVI - PVI2 Eta  (PX: antisymmetrized inverse transforms of X)
+    III = cc_product("III")
     PIII = _std_from_cc(ms, lay, III, _INV, -1.0)
-    PVI = _std_from_cc(ms, lay, VI, _INV, -1.0)
-    PVI2 = _std_from_cc(ms, lay, VI2, _INV, -1.0)
-    del VI, VI2
+    # RIII = -sum_K {ja jb J; jc jd K} ph(b,c,K) [III((b,c),(a,d)) + III((a,d),(b,c))]
+    RIII = _cc_from(ms, III, "cc", [(_ALL, (1, 2), (0, 3), (1, 2), -1.0, None), (_ALL, (0, 3), (1, 2), (1, 2), -1.0, None)])
+    del III
+    X = cc_product("VI")
+    PVI = _std_from_cc(ms, lay, X, _INV, -1.0)
+    del X
+    X = cc_product("VI2")
+    PVI2 = _std_from_cc(ms, lay, X, _INV, -1.0)
+    del X
     for ib, (chb, chk) in enumerate(lay.blocks):
         sl = slice(lay.offsets[ib], lay.offsets[ib] + lay.shapes[ib][0] * lay.shapes[ib][1])
         shape = lay.shapes[ib]
         g, e = Gamma.two.block(ib), Eta.two.block(ib)
-        P3, P6, P62 = (x[sl].view(shape) for x in (PIII, PVI, PVI2))
+        P3, P6, P62 = (dv.here(x[sl]).view(shape) for x in (PIII, PVI, PVI2))
         Z.two.block(ib).add_(P3 @ g + g @ P3.T - e @ P6 - P62 @ e)
     del PIII, PVI, PVI2
 
-    # RIII = -sum_K {ja jb J; jc jd K} ph(b,c,K) [III((b,c),(a,d)) + III((a,d),(b,c))]
-    # RV   = +sum_K {...} ph(b,c,K) [V((a,d),(b,c)) + hE hG V((b,c),(a,d))]
-    RIII = _cc_from(ms, III, "cc", [(_ALL, (1, 2), (0, 3), (1, 2), -1.0, None), (_ALL, (0, 3), (1, 2), (1, 2), -1.0, None)])
-    RV = _cc_from(ms, V, "cc", [(_ALL, (0, 3), (1, 2), (1, 2), 1.0, None), (_ALL, (1, 2), (0, 3), (1, 2), hE * hG, None)])
-    del III, V
-    F = torch.zeros_like(E)
-    for (ch, n, J, Eb), (_, _, _, Gb), (_, _, _, Rv), (_, _, _, R3) in zip(
-            _cc_blocks(fp, E), _cc_blocks(fp, G), _cc_blocks(fp, RV), _cc_blocks(fp, RIII)):
-        off = fp.offset[ch]
-        F[off:off + 4 * n * n] = (Eb @ Rv + Gb @ R3).reshape(-1)
-    del RV, RIII
-    Z.two.data += _std_from_cc(ms, lay, F, _MODE1, -1.0, phase_ab=True)
+    # RV = +sum_K {...} ph(b,c,K) [V((a,d),(b,c)) + hE hG V((b,c),(a,d))];  F = E RV + G RIII, written over RV
+    X = cc_product("V")
+    F = _cc_from(ms, X, "cc", [(_ALL, (0, 3), (1, 2), (1, 2), 1.0, None), (_ALL, (1, 2), (0, 3), (1, 2), hE * hG, None)])
+    del X
+    for ch, off, n, J in fp.channels:
+        sl = slice(off, off + 4 * n * n)
+        Eb, Gb = dv.here(E[sl]).view(2 * n, 2 * n), dv.here(G[sl]).view(2 * n, 2 * n)
+        Rv, R3 = dv.here(F[sl]).view(2 * n, 2 * n), dv.here(RIII[sl]).view(2 * n, 2 * n)
+        dv.store(F[sl], (Eb @ Rv + Gb @ R3).reshape(-1))
+    del RIII
+    dv.add_into(Z.two.data, _std_from_cc(ms, lay, F, _MODE1, -1.0, phase_ab=True))
+    del F
 
     # standard-channel intermediates IV = EP (EP o C) + (EP (EP o D))^T,  VII = GP (EP o D) + hE (EP o D)^T GP
     dbl = _std_doubled(ms)
     EP, GP = _std_doubled_op(Eta), _std_doubled_op(Gamma)
-    IV, VII = torch.zeros_like(EP), torch.zeros_like(EP)
+    IV, VII = dv.zeros_like(EP), dv.zeros_like(EP)
     for ch, off, n, J in dbl.channels:
         sl = slice(off, off + 4 * n * n)
-        ep, gp = EP[sl].view(2 * n, 2 * n), GP[sl].view(2 * n, 2 * n)
+        ep, gp = dv.here(EP[sl]).view(2 * n, 2 * n), dv.here(GP[sl]).view(2 * n, 2 * n)
         tbc = ms.channels[ch]
         x = np.concatenate([tbc.p, tbc.q])
         y = np.concatenate([tbc.q, tbc.p])
@@ -623,21 +641,24 @@ def comm223_232_chi2b(Eta, Gamma, Z):
         nx, ny = config.to_device(occ[x]), config.to_device(occ[y])
         C = ep * (Q[:, None] * nx[None, :] + P[:, None] * (1 - nx)[None, :])
         D = ep * (Q[:, None] * ny[None, :] + P[:, None] * (1 - ny)[None, :])
-        IV[sl] = (ep @ C + (ep @ D).T).reshape(-1)
-        VII[sl] = (gp @ D + hE * (D.T @ gp)).reshape(-1)
+        dv.store(IV[sl], (ep @ C + (ep @ D).T).reshape(-1))
+        dv.store(VII[sl], (gp @ D + hE * (D.T @ gp)).reshape(-1))
     del EP, GP
     RIV = _cc_from(ms, IV, "std", [(_ALL, (0, 3), (2, 1), None, -1.0, None)])
+    del IV
     RVII = _cc_from(ms, VII, "std", [(_ALL, (0, 3), (1, 2), (1, 2), 1.0, None)])
-    del IV, VII
-    F2, F3 = torch.zeros_like(E), torch.zeros_like(E)
-    for (ch, n, J, Eb), (_, _, _, Gb), (_, _, _, R4), (_, _, _, R7) in zip(
-            _cc_blocks(fp, E), _cc_blocks(fp, G), _cc_blocks(fp, RIV), _cc_blocks(fp, RVII)):
-        off = fp.offset[ch]
-        F2[off:off + 4 * n * n] = (R4 @ Gb).reshape(-1)
-        F3[off:off + 4 * n * n] = (R7 @ Eb).reshape(-1)
-    del RIV, RVII, E, G
-    Z.two.data += _std_from_cc(ms, lay, F2, _INV, -0.5)
-    Z.two.data += _std_from_cc(ms, lay, F3, _INV_QP, -0.5, phase_ab=True)
+    del VII
+    # F2 = RIV G (over RIV), F3 = RVII E (over RVII)
+    for ch, off, n, J in fp.channels:
+        sl = slice(off, off + 4 * n * n)
+        Eb, Gb = dv.here(E[sl]).view(2 * n, 2 * n), dv.here(G[sl]).view(2 * n, 2 * n)
+        R4, R7 = dv.here(RIV[sl]).view(2 * n, 2 * n), dv.here(RVII[sl]).view(2 * n, 2 * n)
+        dv.store(RIV[sl], (R4 @ Gb).reshape(-1))
+        dv.store(RVII[sl], (R7 @ Eb).reshape(-1))
+    del E, G
+    dv.add_into(Z.two.data, _std_from_cc(ms, lay, RIV, _INV, -0.5))
+    del RIV
+    dv.add_into(Z.two.data, _std_from_cc(ms, lay, RVII, _INV_QP, -0.5, phase_ab=True))
 
 
 # ----------------------------------------------------------------------------- drivers
@@ -670,6 +691,7 @@ def _run_tensor(name, Eta, Gamma, Z):
 def _run(chi1b, chi2b, Eta, Gamma, Z):
     if not (use_1b_intermediates or use_2b_intermediates):
         return              # both topologies switched off: nothing to add (as imsrg++)
+    Eta, Gamma = dv.compute(Eta), dv.compute(Gamma)
     if not (Gamma.is_scalar and Z.is_scalar):
         _run_tensor("comm223_231" if chi1b is comm223_231_chi1b else "comm223_232", Eta, Gamma, Z)
         return

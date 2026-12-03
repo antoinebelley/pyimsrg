@@ -27,21 +27,31 @@ STRING_PAR = {
     # sm_states is given (KSHELL-like '0+3,2+2'); nuclei like 'Ca48' (default: the target A, Z)
     "sm_states": "", "sm_nucleus": "default", "sm_daughter": "default", "sm_daughter_states": "default",
     "sm_store_device": "default", "sm_output": "default", "sm_hw_truncation": "none", "sm_ph_truncation": "none",
+    # parity-violating observables (pyimsrg.pvflow): on when pv_interactions is given
+    "pv_method": "split", "pv_generator": "default", "pv_core_generator": "white", "pv_file_hermiticity": "anti",
+    "pv_output": "default", "pv_solver": "gmres",
+    # devices for the large intermediates of the IMSRG(3f2) factorized commutators (pyimsrg.devices): "auto" = the
+    # other GPUs of the job, "none", "cpu", or a list such as "cuda:1,cuda:2"
+    "storage_devices": "auto",
 }
 
 DOUBLE_PAR = {
     "hw": 20.0, "smax": 200.0, "dsmax": 0.5, "ds_0": 0.5, "domega": 0.1, "omega_norm_max": 0.25,
     "ode_tolerance": 1e-6, "denominator_delta": 0.0, "BetaCM": 0.0, "hwBetaCM": -1.0, "eta_criterion": 1e-6,
     "hw_trap": -1.0, "dE3max": 99.0, "OccNat3Cut": -1.0, "threebody_threshold": 0.0,
+    "pv_ds": -1.0, "pv_eta_criterion": 1e-12,
 }
 
 INT_PAR = {
     "A": -1, "e3max": 12, "emax": 6, "lmax": 99999, "lmax3": -1, "nsteps": -1, "file2e1max": 12,
     "file2e2max": -1, "file2lmax": -1, "file3e1max": 12, "file3e2max": -1, "file3e3max": 12, "atomicZ": -1,
     "emax_unocc": -1, "emax_imsrg": -1, "e2max_imsrg": -1, "e3max_imsrg": -1, "emax_3body_imsrg": -1,
+    "pv_max_iter": 500,
 }
 
-VEC_PAR = {"Operators": [], "OperatorsFromFile": [], "OperatorsPT1": [], "OperatorsRPA": [], "OperatorsTDA": [], "SPWF": []}
+VEC_PAR = {"Operators": [], "OperatorsFromFile": [], "OperatorsPT1": [], "OperatorsRPA": [], "OperatorsTDA": [], "SPWF": [],
+           # pyimsrg-specific: PV interactions 'label:source[:scale[:anti|herm]]' and observables (pyimsrg.pvflow)
+           "pv_interactions": [], "pv_operators": []}
 
 
 def _cpp_int(s):

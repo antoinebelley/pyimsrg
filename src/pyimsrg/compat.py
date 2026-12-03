@@ -8,18 +8,19 @@ The device is chosen with the environment variable ``PYIMSRG_DEVICE`` (``cpu``, 
 
 The classes keep the C++ names and methods: ModelSpace, Operator (with ``ThreeBody`` in the
 ``no2b`` and ``no2bhalf`` modes), ReadWrite, HartreeFock, HFMBPT, IMSRGSolver, Generator,
-IMSRGProfiler, plus OperatorFromString, Trel_Op and the Commutator and BCH namespaces.  Arithmetic follows imsrg++,
+IMSRGProfiler, the parity-violating IMSRGSolverPV and GeneratorPV, RPA, plus OperatorFromString, Trel_Op,
+SchiffOp, SchiffOp_rr2, SchiffOp_r3 and the Commutator and BCH namespaces.  Arithmetic follows imsrg++,
 including the three-body part (``H *= c``, ``H += H2``), except that 16-bit three-body storage is
 promoted to 32 bits when scaled or added; set ``ThreeBodyNO2B.round_half_arithmetic = True`` to
 round like imsrg++ (see io/no2b.py).  IMSRG(3f2): the hunter-gatherer mode, the factorized BCH correction,
 the factorized double commutators and the perturbative triples are available.  Features pyimsrg does not
-have (IMSRG(3) with three-body storage, the parity-violating solvers) raise NotImplementedError instead of
-silently doing something else.
+have (IMSRG(3) with three-body storage) raise NotImplementedError instead of silently doing something else.
 """
 import weakref
 from types import SimpleNamespace
 
 from . import config
+from . import devices as _devices
 from . import modelspace as _modelspace
 from . import operator as _operator
 from .commutator import commutator as _commutator
@@ -31,20 +32,30 @@ from .io.shellmodel import write_nushellx_int, write_nushellx_sps, write_tensor_
 from .normal_ordering import (do_normal_ordering, do_normal_ordering_core, renormal_order_core, undo_normal_ordering,
                               undo_normal_ordering_core)
 from .observables.basic import trel_op
+from .observables import pv as _pv
 from .observables.registry import operator_from_string
+from .rpa import RPA as _RPA
 from .commutator import factorized as _factorized
 from .commutator import imsrg3 as _imsrg3
 from .commutator import imsrg3t as _imsrg3t
 from .commutator.tensor import commutator_scalar_tensor as _commutator_scalar_tensor
 from .solver import bch as _bch
-from .solver.bch import bch_product, bch_transform
+from .solver.bch import bch_product, bch_product_pv, bch_transform, bch_transform_pv
 from .solver.generator import Generator as _Generator
 from .solver.magnus import IMSRGSolver as _IMSRGSolver
 from .solver.magnus import mp2_energy, mp3_energy
+from .solver.pv import GeneratorPV as _GeneratorPV
+from .solver.pv import IMSRGSolverPV as _IMSRGSolverPV
 
 __all__ = ["ModelSpace", "Operator", "ThreeBodyME", "ReadWrite", "HartreeFock", "HFMBPT", "IMSRGSolver", "Generator",
            "IMSRGProfiler", "OperatorFromString", "Trel_Op", "Commutator", "BCH", "IMSRGSolverPV", "GeneratorPV",
-           "ThreeBodyNO2B"]
+           "ThreeBodyNO2B", "RPA", "SchiffOp", "SchiffOp_rr2", "SchiffOp_r3"]
+
+
+def _compute_copy(op):
+    """A copy of op on the compute device (operators may be parked on storage devices, see devices.py)."""
+    c = _devices.compute(op)
+    return c.copy() if c is op else c
 
 
 def _not_available(feature):
@@ -418,6 +429,18 @@ def Trel_Op(ms):
     return Operator.wrap(trel_op(ms))
 
 
+def SchiffOp(ms, Rms):
+    return Operator.wrap(_pv.schiff_op(ms, Rms))
+
+
+def SchiffOp_rr2(ms, Rms):
+    return Operator.wrap(_pv.schiff_op_rr2(ms, Rms))
+
+
+def SchiffOp_r3(ms, Rms):
+    return Operator.wrap(_pv.schiff_op_r3(ms, Rms))
+
+
 # ---------------------------------------------------------------------------------- ReadWrite
 class ReadWrite:
     """File input/output.  The names of the last interaction files read go in the headers of the outputs."""
@@ -582,14 +605,17 @@ class IMSRGSolver:
     def SetHunterGatherer(self, tf):
         self.solver.hunter_gatherer = bool(tf)
 
+    def SetOnly1bEta(self, tf):
+        self.solver.generator.only_1b_eta = bool(tf)
+
     def Solve(self):
         self.solver.solve()
 
     def GetH_s(self):
-        return Operator.wrap(self.solver.H_s.copy())
+        return Operator.wrap(_compute_copy(self.solver.H_s))
 
     def Transform(self, op):
-        return Operator.wrap(self.solver.transform(op.op))
+        return Operator.wrap(_devices.compute(self.solver.transform(op.op)))
 
     def CleanupScratch(self):
         self._cleanup()
@@ -623,7 +649,9 @@ class Generator:
         self.gen.denominator_delta_index = i
 
     SetUseIsospinAveraging = staticmethod(_only_false("Isospin averaging of the generator"))
-    SetOnly1bEta = staticmethod(_only_false("SetOnly1bEta"))
+
+    def SetOnly1bEta(self, tf):
+        self.gen.only_1b_eta = bool(tf)
 
     def Update(self, H, Eta):
         """Eta = eta(H)."""
@@ -631,7 +659,7 @@ class Generator:
 
     def UpdateGeneral(self, H, H_denom, Eta):
         """Eta = eta(H) with the energy denominators of H_denom."""
-        self.gen.update(H.op, Eta.op, H_denom=H_denom.op)
+        _Generator.update(self.gen, H.op, Eta.op, H_denom=H_denom.op)
 
 
 class IMSRGProfiler:
@@ -655,14 +683,105 @@ class IMSRGProfiler:
         return config.profiler.counter.get(name, 0)
 
 
-class IMSRGSolverPV:
-    def __init__(self, *args, **kwargs):
-        _not_available("IMSRGSolverPV (parity-violating IMSRG)")
+class IMSRGSolverPV(IMSRGSolver):
+    """Parity-violating IMSRG(2): H and the parity-odd V_PV flow together (solver/pv.py).
+
+    Unlike imsrg++, SetGenerator also sets the PV generator, and the flows run without first setting the
+    denominator Hamiltonian by hand (the C++ GeneratorPV leaves it unset and crashes).
+    """
+
+    def __init__(self, H, VPT):
+        self.solver = _IMSRGSolverPV(H.op, VPT.op)
+        self._cleanup = weakref.finalize(self, self.solver.cleanup_scratch)
+
+    @property
+    def Etapv(self):
+        return Operator.wrap(self.solver.etapv)
+
+    @Etapv.setter
+    def Etapv(self, op):
+        self.solver.etapv = op.op
+
+    def Solve_RK4(self):
+        self.solver.solve_flow_rk4()
+
+    def Solve_magnus_euler(self):
+        self.solver.solve_magnus_euler()
+
+    def AddOperator(self, op):
+        self.solver.add_operator(op.op)
+
+    def AddOperatorPV(self, op):
+        self.solver.add_operator_pv(op.op)
+
+    def GetOperator(self, i):
+        return Operator.wrap(self.solver.get_operator(i).copy())
+
+    def GetOperatorPV(self, i):
+        return Operator.wrap(self.solver.get_operator_pv(i).copy())
+
+    def GetVPT_s(self):
+        return Operator.wrap(self.solver.V_s.copy())
+
+    def SetGeneratorPV(self, generator):
+        self.solver.set_generator_pv(generator)
+
+    def SetOmegaPV(self, index, Omega):
+        self.solver.set_omega_pv(index, Omega.op)
+
+    def SetOnly1bEta(self, tf):
+        self.solver.set_only_1b_eta(tf)
+
+    def Transform(self, op, opPV):
+        out, out_pv = self.solver.transform(op.op, opPV.op)
+        return Operator.wrap(out), Operator.wrap(out_pv)
 
 
-class GeneratorPV:
-    def __init__(self, *args, **kwargs):
-        _not_available("GeneratorPV (parity-violating IMSRG)")
+class GeneratorPV(Generator):
+    """Generator pair (Eta, Eta_PV) of the parity-violating IMSRG."""
+
+    def __init__(self):
+        self.gen = _GeneratorPV()
+
+    def Update(self, H, V, Eta, Etapv):
+        self.gen.update(H.op, V.op, Eta.op, Etapv.op)
+
+
+class RPA:
+    """RPA / TDA phonons of a normal-ordered H (rpa.py)."""
+
+    def __init__(self, H):
+        self.rpa = _RPA(H.op)
+
+    def ConstructAMatrix(self, J, parity, Tz, Isovector):
+        self.rpa.construct_A_matrix(J, parity, Tz, Isovector)
+
+    def ConstructBMatrix(self, J, parity, Tz, Isovector):
+        self.rpa.construct_B_matrix(J, parity, Tz, Isovector)
+
+    def SolveCP(self):
+        self.rpa.solve_cp()
+
+    def SolveTDA(self):
+        self.rpa.solve_tda()
+
+    def SolveRPA(self):
+        self.rpa.solve_rpa()
+
+    def TransitionToGroundState(self, OpIn, mu):
+        return self.rpa.transition_to_ground_state(OpIn.op, mu)
+
+    def PVCouplingEffectiveCharge(self, OpIn, k, l):
+        return self.rpa.pv_coupling_effective_charge(OpIn.op, k, l)
+
+    def GetEnergies(self):
+        return [float(x) for x in self.rpa.get_energies()]
+
+    def GetX(self, i):
+        return [float(x) for x in self.rpa.get_x(i)]
+
+    def GetY(self, i):
+        return [float(x) for x in self.rpa.get_y(i)]
 
 
 # ---------------------------------------------------------------------------------- namespaces
@@ -734,6 +853,9 @@ Commutator = SimpleNamespace(
 BCH = SimpleNamespace(
     BCH_Transform=lambda op, omega: Operator.wrap(bch_transform(op.op, omega.op)),
     BCH_Product=lambda X, Y: Operator.wrap(bch_product(X.op, Y.op)),
+    BCH_TransformPV=lambda op, opPV, omega, omegaPV: tuple(
+        Operator.wrap(o) for o in bch_transform_pv(op.op, opPV.op, omega.op, omegaPV.op)),
+    BCH_ProductPV=lambda X, XPV, Y, YPV: tuple(Operator.wrap(o) for o in bch_product_pv(X.op, XPV.op, Y.op, YPV.op)),
     SetUseFactorizedCorrection=_bch.set_use_factorized_correction,
     SetUseFactorizedCorrectionBCH_product=_switch(_bch, "use_factorized_correction_bch_product"),
 )

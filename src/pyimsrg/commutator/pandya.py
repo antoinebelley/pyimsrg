@@ -16,6 +16,7 @@ import numpy as np
 import torch
 
 from .. import config
+from .. import devices as dv
 from .tables import expand, gather, get_layout_tables, get_tables, weighted_chunks
 
 SQRT2 = math.sqrt(2.0)
@@ -48,11 +49,12 @@ class ForwardList:
         self.size = off
         cat = lambda xs: np.concatenate(xs) if xs else np.zeros(0, dtype=np.int64)
         a, b, c, d = cat(a_l), cat(b_l), cat(c_l), cat(d_l)
-        self.a = torch.as_tensor(a.astype(np.int16), device=config.device)
-        self.b = torch.as_tensor(b.astype(np.int16), device=config.device)
-        self.c = torch.as_tensor(c.astype(np.int16), device=config.device)
-        self.d = torch.as_tensor(d.astype(np.int16), device=config.device)
-        self.Jcc = torch.as_tensor(cat(J_l).astype(np.int16), device=config.device)
+        # element lists in the storage pool (devices.py), read chunk by chunk
+        self.a = dv.from_numpy(a.astype(np.int16), torch.int16)
+        self.b = dv.from_numpy(b.astype(np.int16), torch.int16)
+        self.c = dv.from_numpy(c.astype(np.int16), torch.int16)
+        self.d = dv.from_numpy(d.astype(np.int16), torch.int16)
+        self.Jcc = dv.from_numpy(cat(J_l).astype(np.int16), torch.int16)
         # chunks of at most CHUNK (element, J) pairs
         j2 = ms.j2
         nJ = (np.minimum(j2[a] + j2[d], j2[c] + j2[b]) - np.maximum(abs(j2[a] - j2[d]), abs(j2[c] - j2[b]))) // 2 + 1
@@ -106,10 +108,10 @@ def pandya_forward(X, Y, fl):
     bid = torch.diagonal(lt.bid).contiguous()
     occ = config.to_device(ms.occ)
     xd, yd = X.two.data, Y.two.data
-    Xbar = torch.empty(fl.size, dtype=config.DTYPE, device=config.device)
-    Ybar = torch.empty(fl.size, dtype=config.DTYPE, device=config.device)
+    Xbar = dv.zeros(fl.size)
+    Ybar = dv.zeros(fl.size)
     for s, e in fl.chunks:
-        a, b, c, d = (t[s:e].long() for t in (fl.a, fl.b, fl.c, fl.d))
+        a, b, c, d = (dv.here(t[s:e]).long() for t in (fl.a, fl.b, fl.c, fl.d))
         ja, jb, jc, jd = tab.j2[a], tab.j2[b], tab.j2[c], tab.j2[d]
         Jmin = torch.maximum(torch.abs(ja - jd), torch.abs(jc - jb)) // 2
         Jmax = torch.minimum(ja + jd, jc + jb) // 2
@@ -122,13 +124,13 @@ def pandya_forward(X, Y, fl):
         ok &= blk >= 0
         blk = torch.where(ok, blk, 0)
         flat = torch.where(ok, gather(lt.offsets, blk) + lb * gather(lt.ncols, blk) + lk, 0)
-        s6 = gather(_sixj_base(tab, tab.jidx[a], tab.jidx[b], fl.Jcc[s:e].long(), tab.jidx[c], tab.jidx[d]), ei)
+        s6 = gather(_sixj_base(tab, tab.jidx[a], tab.jidx[b], dv.here(fl.Jcc[s:e]).long(), tab.jidx[c], tab.jidx[d]), ei)
         w = torch.where(ok, -gather(six, s6 + J) * gather(pphase, cb) * gather(pphase, ad), 0.0)
         xs = torch.zeros(e - s, dtype=config.DTYPE, device=config.device).index_add_(0, ei, w * gather(xd, flat))
         ys = torch.zeros(e - s, dtype=config.DTYPE, device=config.device).index_add_(0, ei, w * gather(yd, flat))
         norm = torch.where(a == d, SQRT2, 1.0) * torch.where(c == b, SQRT2, 1.0)
-        Xbar[s:e] = xs * norm * (occ[a] - occ[b])
-        Ybar[s:e] = ys * norm * Y.herm
+        dv.store(Xbar[s:e], xs * norm * (occ[a] - occ[b]))
+        dv.store(Ybar[s:e], ys * norm * Y.herm)
     return Xbar, Ybar
 
 
@@ -150,16 +152,16 @@ class InverseList:
             out1.append(off + r * n + c)
             out2.append(off + c * n + r)
         cat = lambda xs, dt: np.concatenate(xs).astype(dt) if xs else np.zeros(0, dtype=dt)
-        dev = config.device
         i, j, k, l = cat(I, np.int64), cat(Jo, np.int64), cat(K, np.int64), cat(L, np.int64)
-        self.i = torch.as_tensor(i.astype(np.int16), device=dev)
-        self.j = torch.as_tensor(j.astype(np.int16), device=dev)
-        self.k = torch.as_tensor(k.astype(np.int16), device=dev)
-        self.l = torch.as_tensor(l.astype(np.int16), device=dev)
-        self.J = torch.as_tensor(cat(JJ, np.int16), device=dev)
+        # element lists in the storage pool (devices.py), read chunk by chunk
+        self.i = dv.from_numpy(i.astype(np.int16), torch.int16)
+        self.j = dv.from_numpy(j.astype(np.int16), torch.int16)
+        self.k = dv.from_numpy(k.astype(np.int16), torch.int16)
+        self.l = dv.from_numpy(l.astype(np.int16), torch.int16)
+        self.J = dv.from_numpy(cat(JJ, np.int16), torch.int16)
         o1, o2 = cat(out1, np.int64), cat(out2, np.int64)
-        self.out1 = torch.as_tensor(o1, device=dev)
-        self.out2 = torch.as_tensor(o2, device=dev)
+        self.out1 = dv.from_numpy(o1, torch.int64)
+        self.out2 = dv.from_numpy(o2, torch.int64)
         self.size = len(o1)
         # chunks of at most CHUNK (element, J') pairs, both recoupling terms together
         j2 = ms.j2
@@ -190,9 +192,9 @@ def add_inverse_pandya(zflat, fl, Z):
     hZ = Z.herm
     data = Z.two.data
     for s, e in il.chunks:
-        i, j, k, l = (t[s:e].long() for t in (il.i, il.j, il.k, il.l))
-        J = il.J[s:e].long()
-        out1, out2 = il.out1[s:e], il.out2[s:e]
+        i, j, k, l = (dv.here(t[s:e]).long() for t in (il.i, il.j, il.k, il.l))
+        J = dv.here(il.J[s:e]).long()
+        out1, out2 = dv.here(il.out1[s:e]), dv.here(il.out2[s:e])
         ji, jj, jk, jl = tab.j2[i], tab.j2[j], tab.j2[k], tab.j2[l]
         xi, xj, xk, xl = tab.jidx[i], tab.jidx[j], tab.jidx[k], tab.jidx[l]
         comm = []
@@ -205,7 +207,7 @@ def add_inverse_pandya(zflat, fl, Z):
             ei, Jp = expand(lo, (hi - lo + 1).clamp(min=0))
             off = Jp * (N * N)
             idx = gather(fl.zrow, gather(bra, ei) + off) + gather(fl.zcol, gather(ket, ei) + off)
-            val = gather(six, gather(s6, ei) + Jp) * gather(zflat, idx.clamp_(max=fl.zsize))
+            val = gather(six, gather(s6, ei) + Jp) * dv.take(zflat, idx.clamp_(max=fl.zsize))
             comm.append(-torch.zeros(e - s, dtype=config.DTYPE, device=config.device).index_add_(0, ei, val))
         commij, commji = comm
         ph_ijkl = torch.where(((ji + jj + jk + jl) // 2) % 2 == 0, 1.0, -1.0)
@@ -232,21 +234,22 @@ def comm222_phss(X, Y, Z):
     fl = _forward_list(ms)
     Xbar, Ybar = pandya_forward(X, Y, fl)
     hy = Y.herm
-    zflat = torch.zeros(fl.zsize + 1, dtype=config.DTYPE, device=config.device)   # all Zbar blocks + a zero
+    zflat = dv.zeros(fl.zsize + 1)                    # all Zbar blocks + a zero (storage pool)
     head_sign = 1.0 if (Z.herm == 1 and X.herm != Y.herm) else -1.0
     for ch, foff, nk, nph in fl.channels:
         if nph == 0:
             continue
         n = nk * 2 * nph
-        Xt = Xbar[foff:foff + n].view(nk, 2 * nph)
-        Yb = Ybar[foff:foff + n].view(nk, 2 * nph).T
+        Xt = dv.here(Xbar[foff:foff + n]).view(nk, 2 * nph)
+        Yb = dv.here(Ybar[foff:foff + n]).view(nk, 2 * nph).T
         phaseY = fl.phase_ket[ch][None, :] * fl.phase_ph[ch][:, None] * hy
         Yflip = torch.cat([Yb[nph:] * phaseY, Yb[:nph] * phaseY], dim=0)
         Zb = Xt @ torch.cat([Yb, Yflip], dim=1)
-        out = zflat[fl.zoff[ch]:fl.zoff[ch] + 2 * nk * nk].view(nk, 2 * nk)
+        out = torch.empty((nk, 2 * nk), dtype=config.DTYPE, device=config.device)
         head = Zb[:, :nk]
         out[:, :nk] = head + head_sign * head.T
         pk = fl.phase_ket[ch]
         tail = Zb[:, nk:]
         out[:, nk:] = tail + tail.T * (pk[:, None] * pk[None, :])
+        dv.store(zflat[fl.zoff[ch]:fl.zoff[ch] + 2 * nk * nk], out.reshape(-1))
     add_inverse_pandya(zflat, fl, Z)
