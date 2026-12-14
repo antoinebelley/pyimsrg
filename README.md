@@ -20,10 +20,22 @@ C++ function to its Python counterpart.
 
 ## Installation
 
-Requirements: Python >= 3.9, `torch` >= 2.0, `numpy`, `scipy`.  `pytest` and `sympy` are needed to run
-the tests.
+Requirements: Python >= 3.9, `torch` >= 2.2, `numpy` >= 1.26, `scipy` >= 1.11.  `pytest` and `sympy` are
+needed to run the tests (extra `[test]`).  pyimsrg is a standard pip package (wheel and sdist, see
+[docs/release.md](docs/release.md)); it is not on PyPI yet.  Installing it gives the `pyimsrg` command (driver,
+`pyimsrg --version`, `pyimsrg help`) and `pyimsrg-shell` (shell-model toolkit).
 
-### Laptop / workstation
+### With pip, without a clone
+
+```bash
+pip install "git+https://github.com/antoinebelley/pyimsrg.git"          # or a wheel built with `python -m build`
+pip install "pyimsrg[test] @ git+https://github.com/antoinebelley/pyimsrg.git"   # with pytest, sympy
+```
+
+pip installs `torch` from PyPI if it is missing (CUDA builds on Linux); to choose a CUDA/ROCm build, install
+torch first, pip then keeps it.
+
+### Laptop / workstation (development)
 
 ```bash
 git clone <this repository> pyimsrg && cd pyimsrg
@@ -518,6 +530,7 @@ with `--runslow`, emax 4 with NN+3N).
   elements, what lives on the GPU.
 * [docs/porting_map.md](docs/porting_map.md): imsrg++ file/function -> pyimsrg file/function.
 * [docs/hpc.md](docs/hpc.md): GPU runs, memory per emax, scratch directory, Slurm on Fir.
+* [docs/release.md](docs/release.md): what the wheel and sdist contain, building, the release checklist.
 * `scripts/benchmark.py`: time one commutator / one Magnus step at a given emax on cpu or cuda.
 
 ## License and credits

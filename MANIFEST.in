@@ -1,0 +1,7 @@
+# Source distribution: the package (src/), README, LICENSE and pyproject come by default; add the test suite
+# (with its small fixtures), the documentation and the scripts.  The wheel only contains src/pyimsrg.
+graft tests
+graft docs
+graft scripts
+prune scratch_golden
+global-exclude __pycache__ *.py[cod] .DS_Store

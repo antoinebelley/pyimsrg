@@ -1,23 +1,50 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyimsrg"
-version = "0.1.0"
-description = "Pure-Python (PyTorch) port of imsrg++: HF + Magnus IMSRG(2) for nuclei, CPU or GPU"
+dynamic = ["version"]            # pyimsrg.__version__ (src/pyimsrg/__init__.py)
+description = "PyTorch port of imsrg++: Hartree-Fock and (VS-)IMSRG(2), IMSRG(3), IMSRG(3f2), PV-IMSRG and a GPU shell model for nuclei, on CPU or GPU"
 readme = "README.md"
-license = { text = "GPL-3.0-or-later" }
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
 requires-python = ">=3.9"
 authors = [{ name = "Antoine Belley" }]
-dependencies = ["numpy", "scipy", "torch>=2.0"]
+keywords = ["nuclear physics", "IMSRG", "in-medium similarity renormalization group", "ab initio",
+            "valence-space", "shell model", "imsrg++", "pytorch", "gpu"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+# lower bounds: the oldest versions the test suite has been run with (see docs/release.md)
+dependencies = [
+    "numpy>=1.26",
+    # torch 2.2, the last release for Intel macOS, is built against numpy 1.x ("Numpy is not available" with 2.x)
+    "numpy<2; platform_system == 'Darwin' and platform_machine == 'x86_64'",
+    "scipy>=1.11",
+    "torch>=2.2",
+]
 
 [project.optional-dependencies]
-test = ["pytest", "sympy"]
+test = ["pytest>=7", "sympy"]
+dev = ["pytest>=7", "sympy", "build", "twine"]
+
+[project.urls]
+Homepage = "https://github.com/antoinebelley/pyimsrg"
+Repository = "https://github.com/antoinebelley/pyimsrg"
+Issues = "https://github.com/antoinebelley/pyimsrg/issues"
 
 [project.scripts]
 pyimsrg = "pyimsrg.cli:main"
 pyimsrg-shell = "pyimsrg.shellmodel.toolkit:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "pyimsrg.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
