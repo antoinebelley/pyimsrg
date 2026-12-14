@@ -459,7 +459,7 @@ def driver_stage(p, ms, hf, solver, HNO, renormal_order, intfile, write_tensor_t
 
     def write(op, fn):
         if op.rank_J == 0 and op.rank_T == 0 and op.parity == 0:
-            write_tokyo(op, fn, "op", *fmt)
+            write_tokyo(op, fn, "op" if p.flag("isospin_average_ops") else "", *fmt)
         else:
             if _needs_red(op) and not op.reduced:
                 op.make_reduced()

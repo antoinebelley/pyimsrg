@@ -23,6 +23,10 @@ STRING_PAR = {
     "denominator_partitioning": "Epstein_Nesbet",
     # pyimsrg-specific
     "device": os.environ.get("PYIMSRG_DEVICE", "auto"), "verbose": "true",
+    # scalar operator .snt files: "false" keeps every proton-neutron two-body element as computed; "true" is
+    # imsrg++.cc (ReadWrite::WriteTokyo mode "op"), which averages each pn element with its charge-exchanged
+    # partner and so changes charge-asymmetric operators such as Rp2
+    "isospin_average_ops": "false",
     # shell-model diagonalization of the written .snt files in the same run (pyimsrg.shellmodel): on when
     # sm_states is given (KSHELL-like '0+3,2+2'); nuclei like 'Ca48' (default: the target A, Z)
     "sm_states": "", "sm_nucleus": "default", "sm_daughter": "default", "sm_daughter_states": "default",

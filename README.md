@@ -474,7 +474,7 @@ the daughter, the isospin of the states.
 | 3N input | `3bme_type=no2b` (`.stream.bin`, `.me3j`, `.gz`), `no2b_precision`, `freeze_occupations`, `discard_no2b_from_3n` |
 | generators | `white`, `atan`, `imaginary-time`, `wegner`, `qtransfer-atan[_n]`, `shell-model`, `shell-model-atan`, `shell-model-imaginary-time`, `shell-model-wegner`; `denominator_partitioning` (Epstein_Nesbet, Moller_Plesset, MP_isospin), `denominator_delta[_orbit]` |
 | valence spaces | named spaces (`p-shell`, `sd-shell`, ...), references `X<A>`, `custom_valence_space` |
-| output | `valence_file_format=tokyo` (scalar and tensor `.snt`), `nushellx` (scalar only) |
+| output | `valence_file_format=tokyo` (scalar and tensor `.snt`), `nushellx` (scalar only). Scalar operator `.snt` files keep every proton-neutron two-body element; imsrg++.cc averages them with their charge-exchanged partners (WriteTokyo mode `"op"`), which biases charge-asymmetric operators such as Rp2; `isospin_average_ops=true` reproduces its files. The NuShellX `.int` format is isospin-coupled and stays averaged |
 | operators | `Operators=` with the names of `imsrg_util::OperatorFromString` (`Rp2`, `Rn2`, `Rm2`, `E2`, `M1`, `Fermi`, `GamowTeller`, `HCM_<hw>`, `OBD_...`, `Schiff_<Rms>`, `Anapole`, `VPT_...`, ...; `python -c "from pyimsrg.observables import registry; print(registry.supported_names())"`), `OperatorsFromFile` with `input_op_fmt=miyagi` (two-body operators), `write_HO_ops`, `write_HF_ops` |
 | other | `scratch` (Omega on disk), `BetaCM` / `hwBetaCM`, `nucleon_mass_correction`, `emax_unocc`, `lmax`, `eta_criterion` |
 

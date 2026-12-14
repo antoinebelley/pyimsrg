@@ -70,3 +70,41 @@ def test_write_nushellx_sps_byte_identical(cpp, space, tmp_path):
     write_nushellx_sps(py_from_cpp(cop, ms, herm=1), str(tmp_path / "py.sp"))
     cpp.ReadWrite().WriteNuShellX_sps(cop, str(tmp_path / "cpp.sp"))
     assert open(tmp_path / "py.sp").read() == open(tmp_path / "cpp.sp").read()
+
+
+def _snt_two_body(path):
+    """{(a, b, c, d, J): value} and {file index: tz} of a scalar Tokyo .snt file (pyimsrg.shellmodel reader)."""
+    from pyimsrg.shellmodel import Snt
+    s = Snt(str(path))
+    tz = {o.index: o.tz for o in s.orbits}
+    return {(a, b, c, d, J1): v for (a, b, c, d, J1, J2), v in s.two.items()}, tz, s
+
+
+def test_write_tokyo_keeps_proton_neutron_elements(tmp_path):
+    """Default mode "": every two-body element of a charge-asymmetric scalar operator (as an evolved Rp2) is written
+    as computed; mode "op" (imsrg++'s operator files) replaces each pn element by its average with the
+    charge-exchanged partner.  (A random hermitian operator: the bare Rp2 has no pn elements within one shell.)"""
+    import torch
+    from pyimsrg.operator import Operator
+    ms = make_ms(2, "N14", "p-shell", hw=20.0, A=14)
+    op = Operator(ms)
+    g = torch.Generator().manual_seed(7)
+    op.two.data = torch.randn(op.two.data.shape, generator=g, dtype=op.two.data.dtype).to(op.two.data.device)
+    for ib in range(len(op.layout.blocks)):
+        b = op.two.block(ib)
+        b.copy_(0.5 * (b + b.T))
+    write_tokyo(op, str(tmp_path / "plain.snt"), "", "none", "none")
+    write_tokyo(op, str(tmp_path / "avg.snt"), "op", "none", "none")
+    plain, tz, s = _snt_two_body(tmp_path / "plain.snt")
+    avg, _, _ = _snt_two_body(tmp_path / "avg.snt")
+    idx = {o.index: ms.get_orbit_index(o.n, o.l, o.j2, o.tz) for o in s.orbits}
+    n_pn = 0
+    for (a, b, c, d, J), v in plain.items():
+        assert v == pytest.approx(op.get_tbme_norm(J, J, idx[a], idx[b], idx[c], idx[d]), rel=1e-12, abs=1e-14)
+        if tz[a] == tz[b]:
+            assert avg[(a, b, c, d, J)] == pytest.approx(v, rel=1e-12, abs=1e-14)
+        else:
+            n_pn += 1
+    assert n_pn > 0
+    pn_diff = max(abs(plain[k] - avg.get(k, 0.0)) for k in plain if tz[k[0]] != tz[k[1]])
+    assert pn_diff > 1e-3          # not charge symmetric: the averaging changes the pn elements

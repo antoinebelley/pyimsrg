@@ -59,6 +59,9 @@ def parse_args(argv=None):
     a.add_argument("--outdir", default="output")
     a.add_argument("--scratch", default="", help="scratch directory for the IMSRG Omega files")
     a.add_argument("--device", default=os.environ.get("PYIMSRG_DEVICE", "cpu"))
+    a.add_argument("--isospin-average-ops", action="store_true",
+                   help="write scalar operators as VS-MBPT.py / imsrg++ (WriteTokyo mode 'op': each proton-neutron "
+                        "element averaged with its charge-exchanged partner); default: the elements as computed")
     return a.parse_args(argv)
 
 
@@ -88,9 +91,11 @@ def prepare_operator(ms, hf, name):
     return op
 
 
-def write_operator(op, filename, f2, f3):
+def write_operator(op, filename, f2, f3, isospin_average=False):
+    """Scalar operators: the proton-neutron elements as computed, or (isospin_average, the "op" mode of VS-MBPT.py /
+    imsrg++) each averaged with its charge-exchanged partner, which changes charge-asymmetric operators (Rp2)."""
     if op.rank_J == 0 and op.rank_T == 0 and op.parity == 0:
-        write_tokyo(op, filename, "op", f2, f3)
+        write_tokyo(op, filename, "op" if isospin_average else "", f2, f3)
     else:
         write_tensor_tokyo(filename, op, f2, f3)
 
@@ -150,7 +155,7 @@ def main(argv=None):
         for n, Xn in enumerate(mbpt.iter_transform(X0)):
             Xc = renormal_order_core(Xn)
             out[f"mbpt_{name}"][f"PT{n}"] = Xc.zero
-            write_operator(Xc, f"{args.outdir}/{tag}_PT{n}_imsrg2_{name}.snt", f2, f3)
+            write_operator(Xc, f"{args.outdir}/{tag}_PT{n}_imsrg2_{name}.snt", f2, f3, args.isospin_average_ops)
             del Xn, Xc
         clock(f"VS-MBPT {name}")
     out["mbpt_order_times"] = mbpt.times
@@ -187,7 +192,7 @@ def main(argv=None):
         for name, X0 in bare_ops.items():
             Xc = renormal_order_core(solver.transform(X0))
             out[f"imsrg_{name}"] = Xc.zero
-            write_operator(Xc, f"{args.outdir}/IMSRG_{tag}_{name}.snt", f2, f3)
+            write_operator(Xc, f"{args.outdir}/IMSRG_{tag}_{name}.snt", f2, f3, args.isospin_average_ops)
             clock(f"VS-IMSRG {name}")
         solver.cleanup_scratch()
         if config.device.type == "cuda":

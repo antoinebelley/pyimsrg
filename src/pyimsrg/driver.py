@@ -133,6 +133,12 @@ def operator_from_file(ms, opff):
     return op
 
 
+def _op_mode(p):
+    """write_tokyo mode of the scalar operator files: "" (pn elements as computed) unless isospin_average_ops=true
+    asks for the "op" mode of imsrg++.cc, which averages each pn element with its charge-exchanged partner."""
+    return "op" if p.flag("isospin_average_ops") else ""
+
+
 def build_modelspace(p):
     emax = p.i["emax"]
     valence = p.s["valence_space"]
@@ -380,7 +386,7 @@ def run(params=None, **kwargs):
                 log(f" IMSRG charge radius = {(op.zero + PROTON_RCH2 + NEUTRON_RCH2 * (A - Z) / Z + DARWIN_FOLDY) ** 0.5}")
             if op.rank_J + op.rank_T + op.parity < 1:
                 if p.s["valence_file_format"] == "tokyo":
-                    write_tokyo(op, intfile + opname + ".snt", "op", p.s["2bme"], p.s["3bme"])
+                    write_tokyo(op, intfile + opname + ".snt", _op_mode(p), p.s["2bme"], p.s["3bme"])
                     written_ops.append((intfile + opname + ".snt", 0, 0, 0))
                 else:
                     write_nushellx_int(op, intfile + opname + ".int", "op", p.s["2bme"], p.s["3bme"])

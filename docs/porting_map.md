@@ -96,7 +96,7 @@ HF monopole; `tbme_flat_index`; `block_id_table`; `diag_ket_entries`).
 |---------|---------|-------|
 | `ReadBareTBME_Darmstadt`, `ReadBareTBME_Darmstadt_from_stream` (text, gz, bin) | `io/me2j.py`: `read_me2j`, `enumerate_me2j`, `file_orbits` | verified |
 | `ReadOperator2b_Miyagi` | `io/miyagi.py`: `read_operator2b_miyagi` | |
-| `WriteTokyo` | `io/shellmodel.py`: `write_tokyo` | verified, byte identical except the version line |
+| `WriteTokyo` | `io/shellmodel.py`: `write_tokyo` | verified, byte identical except the version line (modes `""` and `"op"`). Difference in the drivers: imsrg++.cc writes scalar operators with mode `"op"`, which replaces each proton-neutron element by its average with the charge-exchanged partner and so changes charge-asymmetric operators (Rp2: +0.005 fm in Rch for Mg26 at emax 4); pyimsrg writes them with `""` (`driver.py`, `pvflow.py`, `scripts/imsrg3f2_operators.py`, `scripts/vs_mbpt.py`) unless `isospin_average_ops=true` / `--isospin-average-ops`. `compat.ReadWrite.WriteTokyo` takes the mode it is given, as pyIMSRG |
 | `WriteTensorTokyo` | `io/shellmodel.py`: `write_tensor_tokyo` | verified for random tensor operators |
 | `WriteNuShellX_int` (`WriteNuShellX_intfile`), `WriteNuShellX_sps` | `io/shellmodel.py`: `write_nushellx_int`, `write_nushellx_sps` | verified (the `.sp` file lacks the final empty line of imsrg++, known) |
 | other readers/writers (Navratil, Oslo, `.me3j` full, `WriteOperatorHuman`, binary operators, ...) | not ported | |

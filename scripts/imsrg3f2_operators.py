@@ -85,6 +85,9 @@ def main(argv=None):
     ap.add_argument("--sm-nucleus", default="",
                     help="after the run: shell-model expectation values of the scalar operators (pyimsrg.shellmodel)")
     ap.add_argument("--sm-states", default="0+1", help="states of --sm-nucleus (KSHELL syntax)")
+    ap.add_argument("--isospin-average-ops", action="store_true",
+                    help="write scalar operators as imsrg++ (WriteTokyo mode 'op': each proton-neutron element "
+                         "averaged with its charge-exchanged partner); default: the elements as computed")
     ap.add_argument("--omega-scheme", choices=("hunter-gatherer", "split"), default="hunter-gatherer",
                     help="hunter-gatherer (imsrg_3f2.py) or split Omegas with the cross terms")
     ap.add_argument("--cross-terms", choices=("auto", "on", "off"), default="auto",
@@ -216,7 +219,7 @@ def main(argv=None):
                 Xc.make_reduced()
             fn = f"{base}_{name}_{tag}.snt"
             if Xc.rank_J == 0 and Xc.rank_T == 0 and Xc.parity == 0:
-                write_tokyo(Xc, fn, "op", a.f2, a.f3)
+                write_tokyo(Xc, fn, "op" if a.isospin_average_ops else "", a.f2, a.f3)
                 scalar_files.append(fn)
             else:
                 write_tensor_tokyo(fn, Xc, a.f2, a.f3)

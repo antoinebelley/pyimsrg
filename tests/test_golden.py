@@ -74,8 +74,9 @@ def n14_e2_operators(me2j_emax2, tmp_path_factory, device):
         pytest.skip(why)
     d = tmp_path_factory.mktemp("n14_e2_ops")
     with _chdir(d):
+        # isospin_average_ops=true: the scalar operator files of imsrg++.cc (WriteTokyo mode "op")
         r = run([f"2bme={me2j_emax2}", *SMALL, "A=14", "reference=N14", "valence_space=p-shell",
-                 "Operators=" + ",".join(OPERATORS), f"device={device}", "verbose=false"])
+                 "Operators=" + ",".join(OPERATORS), "isospin_average_ops=true", f"device={device}", "verbose=false"])
     return d, r
 
 
@@ -86,6 +87,32 @@ def test_n14_pshell_operators_snt(n14_e2_operators, opname):
     base = "magnus_N14_p-shell_hw2e+01_e2_A14"
     name = base + (OPERATOR_FILES[opname] if opname else ".snt")
     compare_snt(d / "output" / name, GOLDEN / "n14_pshell_e2_ops" / name, rtol=1e-9, atol=1e-10)
+
+
+def test_n14_pshell_rp2_default_keeps_pn_elements(me2j_emax2, tmp_path, device):
+    """Default export (isospin_average_ops=false): the evolved Rp2 differs from the imsrg++ file only in its
+    proton-neutron two-body elements, which imsrg++ averages with their charge-exchanged partners."""
+    from pyimsrg.shellmodel import Snt
+    why = _tensor_support()
+    if why:
+        pytest.skip(why)
+    with _chdir(tmp_path):
+        run([f"2bme={me2j_emax2}", *SMALL, "A=14", "reference=N14", "valence_space=p-shell", "Operators=Rp2",
+             f"device={device}", "verbose=false"])
+    name = "magnus_N14_p-shell_hw2e+01_e2_A14Rp2.snt"
+    mine, ref = Snt(str(tmp_path / "output" / name)), Snt(str(GOLDEN / "n14_pshell_e2_ops" / name))
+    tz = {o.index: o.tz for o in mine.orbits}
+    assert mine.zero == pytest.approx(ref.zero, rel=1e-9, abs=1e-10)
+    for k, v in ref.one.items():
+        assert mine.one[k] == pytest.approx(v, rel=1e-9, abs=1e-10)
+    pn = 0.0
+    for k in set(mine.two) | set(ref.two):
+        a, b = mine.two.get(k, 0.0), ref.two.get(k, 0.0)
+        if tz[k[0]] == tz[k[1]]:
+            assert a == pytest.approx(b, rel=1e-9, abs=1e-10)
+        else:
+            pn = max(pn, abs(a - b))
+    assert pn > 1e-6
 
 
 PRODUCTION_ARGS = ["file2e1max=18", "file2e2max=36", "file2lmax=18", "file3e1max=18", "file3e2max=36",
@@ -111,7 +138,7 @@ def test_n14_emax4_nn3n_operators_snt(production_files, in_tmpdir, device):
     if why:
         pytest.skip(why)
     run([f"2bme={production_files['2bme']}", f"3bme={production_files['3bme']}", *PRODUCTION_ARGS,
-         "Operators=" + ",".join(OPERATORS), f"device={device}", "verbose=false"])
+         "Operators=" + ",".join(OPERATORS), "isospin_average_ops=true", f"device={device}", "verbose=false"])
     base = "magnus_N14_p-shell_hw2e+01_e4_A14"
     for opname in OPERATORS:
         name = base + OPERATOR_FILES[opname]
