@@ -186,6 +186,9 @@ def main(argv=None):
     lap("flow: valence-space decoupling", t)
 
     factorized.use_1b_intermediates = factorized.use_2b_intermediates = True
+    s.cross_pairs, s._F_last = [], None        # the flow's (Omega, F) pairs: each transformation builds its own
+    if cuda:
+        torch.cuda.empty_cache()
     t = time.time()
     Hs = s.transform(HNO)                      # as the toolkit: H(s) again with both intermediates
     lap("H transformation (3f2, both intermediates)", t)
@@ -198,7 +201,6 @@ def main(argv=None):
     results["cross_terms"] = {"on": cross, "threshold": a.cross_threshold, **bch.cross_term_counts}
     del Hs, Hc                                  # only the Omegas are needed from here on
     s.H_s = s.H_saved = None
-    s.cross_pairs, s._F_last = [], None         # the operators get their own (Omega, F) pairs
     if cuda:
         torch.cuda.empty_cache()
 

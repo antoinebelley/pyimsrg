@@ -29,6 +29,7 @@ storage = []                    # torch.device list
 _configured_for = None          # compute device for which the pool was set up
 force_storage = False
 reserve = 8 * 2**30             # bytes left free on the compute device when it is used as a fallback
+stash_reserve_fraction = 0.4    # stash(): fraction of the compute device kept free for the computation
 margin = 1 * 2**30              # bytes left free on a storage device
 ADD_CHUNK = 1 << 26
 
@@ -178,9 +179,14 @@ def unpark(op):
     return op
 
 
+def _total(dev):
+    return torch.cuda.get_device_properties(dev).total_memory if dev.type == "cuda" else 0
+
+
 def stash(op):
     """Move op (in place) where it can wait until it is used again: a storage device with room, else the compute
-    device if it has room, else host memory (GPU runs; nothing happens on a CPU run or for a three-body operator)."""
+    device if more than ``stash_reserve_fraction`` of it stays free (the factorized commutators need that much
+    headroom), else host memory (GPU runs; nothing happens on a CPU run or for a three-body operator)."""
     if op is None or op.three is not None or config.device.type == "cpu":
         return op
     _ensure()
@@ -188,7 +194,7 @@ def stash(op):
     best = max(storage, key=_free) if storage else None
     if best is not None and (force_storage or _free(best) >= nbytes + margin):
         dev = best
-    elif _free(config.device) >= nbytes + reserve:
+    elif _free(config.device) >= nbytes + max(reserve, stash_reserve_fraction * _total(config.device)):
         dev = config.device
     else:
         dev = torch.device("cpu")
